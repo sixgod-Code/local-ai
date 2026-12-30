@@ -1,0 +1,34 @@
+use_default_settings: true
+general:
+  debug: false
+  instance_name: "Private Local SearXNG"
+  contact_url: "mailto:admin@local.invalid"
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "zh-CN"
+  formats:
+    - html
+    - json
+server:
+  secret_key: "<REPLACE_WITH_OPENSSL_RAND_HEX_32>"
+  limiter: false
+  image_proxy: false
+  method: "GET"
+ui:
+  static_use_hash: true
+engines:
+  - name: bing
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: google
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: baidu
+    disabled: true
+  - name: brave
+    disabled: true

@@ -1,0 +1,16 @@
+[Unit]
+Description=Transparent OpenAI Web-Search Proxy (llama-swap + local SearXNG)
+After=network.target docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/websearch-proxy
+Environment=LLM_UPSTREAM_URL=http://127.0.0.1:8080
+Environment=SEARXNG_URL=http://127.0.0.1:8888
+ExecStart=/opt/voice-gateway/venv/bin/uvicorn websearch_proxy:app --host 127.0.0.1 --port 8085 --no-access-log --log-level warning
+Restart=always
+RestartSec=3
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

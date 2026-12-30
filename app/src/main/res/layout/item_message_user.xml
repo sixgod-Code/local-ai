@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="end"
+    android:orientation="vertical"
+    android:paddingVertical="6dp"
+    android:paddingStart="48dp"
+    android:paddingEnd="2dp">
+
+    <ImageView
+        android:id="@+id/ivUserImage"
+        android:layout_width="180dp"
+        android:layout_height="140dp"
+        android:layout_marginBottom="6dp"
+        android:adjustViewBounds="true"
+        android:background="@drawable/bg_card"
+        android:clipToOutline="true"
+        android:contentDescription="附带图片"
+        android:padding="2dp"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/tvUserContent"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_bubble_user"
+        android:lineSpacingExtra="3dp"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="10dp"
+        android:textColor="#FFFFFF"
+        android:textIsSelectable="true"
+        android:textSize="15sp" />
+
+</LinearLayout>

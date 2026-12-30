@@ -1,0 +1,22 @@
+[package]
+name = "localai_core"
+version = "2.0.0"
+edition = "2021"
+description = "High-performance Rust native core engine for Local AI (audio DSP, streaming think parser, TTS splitter, text search, JNI)"
+license = "MIT"
+
+[lib]
+name = "localai_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

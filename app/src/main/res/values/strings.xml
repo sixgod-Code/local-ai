@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Local AI</string>
+    <string name="new_chat">新对话</string>
+    <string name="input_hint">发消息、传图片，或点右侧话筒语音…</string>
+    <string name="settings_title">节点、MCP 与参数设置</string>
+</resources>

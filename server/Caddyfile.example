@@ -1,0 +1,30 @@
+<YOUR_DOMAIN> {
+    encode zstd gzip
+
+    # 100% Offline Private Voice Gateway (STT + TTS)
+    @audio path /v1/audio/*
+    handle @audio {
+        @unauth_audio {
+            not header Authorization "Bearer <YOUR_API_KEY>"
+        }
+        respond @unauth_audio "Unauthorized" 401
+        reverse_proxy 127.0.0.1:8090 {
+            flush_interval -1
+        }
+    }
+
+    # Transparent OpenAI API + Dual-Mode Offline / -web Search Proxy
+    # Non -web models pass straight through to llama-swap (100% offline);
+    # -web aliases query local SearXNG (127.0.0.1:8888) from the VPS IP only.
+    @api path /v1/* /ollama/*
+    handle @api {
+        @unauth {
+            not header Authorization "Bearer <YOUR_API_KEY>"
+        }
+        respond @unauth "Unauthorized" 401
+        uri strip_prefix /ollama
+        reverse_proxy 127.0.0.1:8085 {
+            flush_interval -1
+        }
+    }
+}

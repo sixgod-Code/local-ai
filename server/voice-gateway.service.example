@@ -1,0 +1,16 @@
+[Unit]
+Description=Private Offline Voice Gateway (SenseVoice STT + Kokoro TTS)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/voice-gateway
+Environment=VOICE_NUM_THREADS=4
+Environment=VOICE_IDLE_UNLOAD_SEC=1800
+ExecStart=/opt/voice-gateway/venv/bin/uvicorn voice_gateway:app --host 127.0.0.1 --port 8090 --no-access-log --log-level warning
+Restart=always
+RestartSec=3
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
