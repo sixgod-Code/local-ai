@@ -135,6 +135,9 @@ class OpenAiClient {
     companion object {
         fun normalizeBaseUrl(raw: String): String = RustCore.normalizeBaseUrl(raw)
         private const val MAX_TOOL_ROUNDS = 6
+
+        private fun JSONObject.optNonNullString(key: String): String =
+            if (isNull(key)) "" else optString(key, "")
     }
 
     suspend fun fetchModels(node: ServerNode): ModelsFetchResult = withContext(Dispatchers.IO) {
@@ -161,7 +164,7 @@ class OpenAiClient {
                 val ids = mutableListOf<String>()
                 for (i in 0 until data.length()) {
                     val item = data.optJSONObject(i) ?: continue
-                    val id = item.optString("id")
+                    val id = item.optNonNullString("id")
                     if (id.isNotBlank()) ids.add(id)
                 }
                 ModelsFetchResult(
@@ -340,14 +343,14 @@ class OpenAiClient {
                     val choice = choices.optJSONObject(0) ?: return
                     val delta = choice.optJSONObject("delta") ?: choice.optJSONObject("message") ?: return
 
-                    val reasoning = delta.optString("reasoning_content", "")
-                        .ifEmpty { delta.optString("reasoning", "") }
+                    val reasoning = delta.optNonNullString("reasoning_content")
+                        .ifEmpty { delta.optNonNullString("reasoning") }
                     if (reasoning.isNotEmpty()) {
                         if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
                         chunkCount++
                         parser.appendReasoning(reasoning)
                     }
-                    val text = delta.optString("content", "")
+                    val text = delta.optNonNullString("content")
                     if (text.isNotEmpty()) {
                         if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
                         chunkCount++
@@ -359,13 +362,13 @@ class OpenAiClient {
                             val tc = tcArr.optJSONObject(i) ?: continue
                             val idx = tc.optInt("index", i)
                             val entry = pendingToolCalls.getOrPut(idx) { PendingToolCall() }
-                            val id = tc.optString("id", "")
+                            val id = tc.optNonNullString("id")
                             if (id.isNotEmpty()) entry.id = id
                             val fn = tc.optJSONObject("function")
                             if (fn != null) {
-                                val fnName = fn.optString("name", "")
+                                val fnName = fn.optNonNullString("name")
                                 if (fnName.isNotEmpty()) entry.name += fnName
-                                val fnArgs = fn.optString("arguments", "")
+                                val fnArgs = fn.optNonNullString("arguments")
                                 if (fnArgs.isNotEmpty()) entry.argsBuf.append(fnArgs)
                             }
                         }

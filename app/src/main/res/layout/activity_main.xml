@@ -153,21 +153,33 @@
                     android:layout_height="wrap_content"
                     android:gravity="center"
                     android:orientation="vertical"
-                    android:padding="24dp">
+                    android:paddingHorizontal="20dp"
+                    android:paddingVertical="14dp">
 
-                    <ImageView
-                        android:layout_width="86dp"
-                        android:layout_height="86dp"
-                        android:contentDescription="Local AI 头像"
-                        android:src="@drawable/ic_localai_mascot" />
+                    <com.google.android.material.card.MaterialCardView
+                        android:layout_width="82dp"
+                        android:layout_height="82dp"
+                        app:cardBackgroundColor="@color/bg_canvas"
+                        app:cardCornerRadius="22dp"
+                        app:cardElevation="0dp"
+                        app:strokeColor="#3338BDF8"
+                        app:strokeWidth="1dp">
+
+                        <ImageView
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:contentDescription="Local AI 头像"
+                            android:scaleType="centerCrop"
+                            android:src="@drawable/ic_localai_mascot" />
+                    </com.google.android.material.card.MaterialCardView>
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
+                        android:layout_marginTop="10dp"
                         android:text="Local AI"
                         android:textColor="@color/accent_blue"
-                        android:textSize="28sp"
+                        android:textSize="26sp"
                         android:textStyle="bold" />
 
                     <TextView
@@ -187,22 +199,22 @@
                         android:id="@+id/tvWelcomeSummary"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
+                        android:layout_marginTop="6dp"
                         android:gravity="center"
                         android:text="100% 私有自建 · 直连本地电脑与私有云大模型"
                         android:textColor="@color/text_secondary"
-                        android:textSize="13sp" />
+                        android:textSize="12.5sp" />
 
                     <TextView
                         android:id="@+id/btnWelcomeVoice"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="18dp"
+                        android:layout_marginTop="14dp"
                         android:background="@drawable/bg_pill_active"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
-                        android:padding="13dp"
+                        android:padding="12dp"
                         android:text="🎙️ 立即进入零第三方私密语音通话"
                         android:textColor="@color/accent_emerald"
                         android:textSize="14sp"
@@ -212,47 +224,47 @@
                         android:id="@+id/layoutQuickPrompts"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="18dp"
+                        android:layout_marginTop="12dp"
                         android:orientation="vertical">
 
                         <TextView
                             android:id="@+id/quickPrompt1"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="9dp"
+                            android:layout_marginBottom="8dp"
                             android:background="@drawable/bg_card"
                             android:clickable="true"
                             android:focusable="true"
-                            android:padding="13dp"
+                            android:padding="11dp"
                             android:text="⚡ 快速测速：用 3 句话介绍一下你自己和当前回复速度"
                             android:textColor="@color/text_primary"
-                            android:textSize="13.5sp" />
+                            android:textSize="13sp" />
 
                         <TextView
                             android:id="@+id/quickPrompt2"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="9dp"
+                            android:layout_marginBottom="8dp"
                             android:background="@drawable/bg_card"
                             android:clickable="true"
                             android:focusable="true"
-                            android:padding="13dp"
+                            android:padding="11dp"
                             android:text="🧠 深度推理：写一份排查 Linux 丢包与高延迟的实战命令清单"
                             android:textColor="@color/text_primary"
-                            android:textSize="13.5sp" />
+                            android:textSize="13sp" />
 
                         <TextView
                             android:id="@+id/quickPrompt3"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="9dp"
+                            android:layout_marginBottom="8dp"
                             android:background="@drawable/bg_card"
                             android:clickable="true"
                             android:focusable="true"
-                            android:padding="13dp"
+                            android:padding="11dp"
                             android:text="⚔️ 切换右上角「PK」让 2–3 个模型同屏并发回答并对比 tok/s"
                             android:textColor="@color/text_secondary"
-                            android:textSize="13sp" />
+                            android:textSize="12.5sp" />
 
                         <TextView
                             android:id="@+id/btnWelcomeGuide"
@@ -262,10 +274,10 @@
                             android:clickable="true"
                             android:focusable="true"
                             android:gravity="center"
-                            android:padding="12dp"
+                            android:padding="11dp"
                             android:text="📖 新手使用指南 · 3 分钟上手 Ollama / 视觉 / 语音 / MCP"
                             android:textColor="@color/accent_blue"
-                            android:textSize="13sp"
+                            android:textSize="12.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
                 </LinearLayout>
@@ -466,11 +478,20 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
-                <ImageView
+                <com.google.android.material.card.MaterialCardView
                     android:layout_width="34dp"
                     android:layout_height="34dp"
-                    android:contentDescription="Local AI 图标"
-                    android:src="@drawable/ic_localai_mascot" />
+                    app:cardBackgroundColor="@color/bg_canvas"
+                    app:cardCornerRadius="10dp"
+                    app:cardElevation="0dp">
+
+                    <ImageView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:contentDescription="Local AI 图标"
+                        android:scaleType="centerCrop"
+                        android:src="@drawable/ic_localai_mascot" />
+                </com.google.android.material.card.MaterialCardView>
 
                 <LinearLayout
                     android:layout_width="0dp"
