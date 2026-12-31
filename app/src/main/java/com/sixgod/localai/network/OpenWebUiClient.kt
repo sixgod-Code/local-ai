@@ -777,20 +777,40 @@ class OpenWebUiClient {
      */
     suspend fun pullRecentSessions(
         node: ServerNode,
-        limit: Int = 12
+        limit: Int = 12,
+        onTokenRefreshed: (suspend (String) -> Unit)? = null
     ): Pair<List<ChatSession>, String?> = withContext(Dispatchers.IO) {
         val origin = normalizeOrigin(node.baseUrl)
-        val (token, err) = resolveToken(node, forceRefresh = node.apiKey.isBlank())
+        var (token, err) = resolveToken(node, forceRefresh = node.apiKey.isBlank())
         if (token == null) return@withContext emptyList<ChatSession>() to (err ?: "认证失败")
+        if (token != node.apiKey.trim() && onTokenRefreshed != null) {
+            withContext(Dispatchers.Main.immediate) { onTokenRefreshed(token) }
+        }
 
         try {
-            val listReq = Request.Builder()
-                .url("$origin/api/v1/chats/?page=1")
-                .header("Authorization", "Bearer $token")
-                .get()
-                .build()
+            fun callList(tok: String) = client.newCall(
+                Request.Builder()
+                    .url("$origin/api/v1/chats/?page=1")
+                    .header("Authorization", "Bearer $tok")
+                    .get()
+                    .build()
+            ).execute()
+
             val summaries = mutableListOf<RemoteChatSummary>()
-            client.newCall(listReq).execute().use { resp ->
+            var listResp = callList(token)
+            if (listResp.code == 401 && node.email.isNotBlank() && node.password.isNotBlank()) {
+                listResp.close()
+                val (newTok, reloginErr) = signIn(origin, node.email, node.password)
+                if (newTok == null) {
+                    return@withContext emptyList<ChatSession>() to (reloginErr ?: "登录过期且自动重登失败")
+                }
+                token = newTok
+                if (onTokenRefreshed != null) {
+                    withContext(Dispatchers.Main.immediate) { onTokenRefreshed(newTok) }
+                }
+                listResp = callList(token)
+            }
+            listResp.use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext emptyList<ChatSession>() to "拉取云端列表失败 HTTP ${resp.code}"
                 }

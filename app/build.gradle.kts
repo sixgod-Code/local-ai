@@ -11,8 +11,8 @@ android {
         applicationId = "com.sixgod.localai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 300
-        versionName = "3.0.0"
+        versionCode = 301
+        versionName = "3.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

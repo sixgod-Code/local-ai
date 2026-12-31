@@ -747,7 +747,17 @@ class MainActivity : AppCompatActivity() {
             var updatedCount = 0
             var lastErr: String? = null
             for (node in owuiNodes) {
-                val (remoteList, err) = openWebUiClient.pullRecentSessions(node, limit = 12)
+                val (remoteList, err) = openWebUiClient.pullRecentSessions(
+                    node = node,
+                    limit = 12,
+                    onTokenRefreshed = { newToken ->
+                        val idx = nodes.indexOfFirst { it.id == node.id }
+                        if (idx >= 0) {
+                            nodes[idx] = nodes[idx].copy(apiKey = newToken)
+                            repo.saveNodes(nodes)
+                        }
+                    }
+                )
                 if (err != null) {
                     lastErr = err
                     continue
