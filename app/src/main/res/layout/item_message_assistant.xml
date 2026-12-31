@@ -170,6 +170,19 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="11.5sp" />
 
+            <TextView
+                android:id="@+id/btnDeleteMsg"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="4dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingHorizontal="8dp"
+                android:text="删除"
+                android:textColor="@color/text_muted"
+                android:textSize="11.5sp" />
+
             <View
                 android:layout_width="0dp"
                 android:layout_height="1dp"

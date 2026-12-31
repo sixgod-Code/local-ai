@@ -1,8 +1,10 @@
 package com.sixgod.localai.ui
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.util.Base64
+import android.util.LruCache
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -14,13 +16,18 @@ import com.sixgod.localai.R
 import com.sixgod.localai.data.ChatMessage
 import com.sixgod.localai.data.CompareEntry
 import com.sixgod.localai.data.MessageRole
+import java.io.File
 
 class ChatAdapter(
     private val messages: MutableList<ChatMessage>,
     private val onCopyText: (String) -> Unit,
+    private val onEditResend: (ChatMessage) -> Unit,
+    private val onDeleteMessage: (ChatMessage) -> Unit,
     private val onRegenerate: (ChatMessage) -> Unit,
     private val onAdoptCompareEntry: (ChatMessage, CompareEntry) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+    private val thumbCache = object : LruCache<String, Bitmap>(16) {}
 
     companion object {
         const val PAYLOAD_STREAM = "STREAM_UPDATE"
@@ -80,27 +87,58 @@ class ChatAdapter(
         }
     }
 
+    private fun decodeThumbnail(msg: ChatMessage): Bitmap? {
+        val key = msg.imagePath?.takeIf { it.isNotBlank() } ?: msg.id
+        thumbCache.get(key)?.let { return it }
+        val bmp = when {
+            !msg.imagePath.isNullOrBlank() && File(msg.imagePath!!).exists() -> runCatching {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                BitmapFactory.decodeFile(msg.imagePath, opts)
+            }.getOrNull()
+            !msg.imageBase64.isNullOrBlank() -> runCatching {
+                val bytes = Base64.decode(msg.imageBase64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+            else -> null
+        }
+        if (bmp != null) thumbCache.put(key, bmp)
+        return bmp
+    }
+
     inner class UserVH(view: View) : RecyclerView.ViewHolder(view) {
         private val ivImage: ImageView = view.findViewById(R.id.ivUserImage)
+        private val tvAttachmentBadge: TextView = view.findViewById(R.id.tvUserAttachmentBadge)
         private val tvContent: TextView = view.findViewById(R.id.tvUserContent)
+        private val btnEdit: TextView = view.findViewById(R.id.btnUserEdit)
+        private val btnCopy: TextView = view.findViewById(R.id.btnUserCopy)
+        private val btnDelete: TextView = view.findViewById(R.id.btnUserDelete)
 
         fun bind(msg: ChatMessage) {
-            val b64 = msg.imageBase64
-            if (!b64.isNullOrBlank()) {
-                val bmp = runCatching {
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                }.getOrNull()
-                if (bmp != null) {
-                    ivImage.visibility = View.VISIBLE
-                    ivImage.setImageBitmap(bmp)
-                } else {
-                    ivImage.visibility = View.GONE
-                }
+            val bmp = decodeThumbnail(msg)
+            if (bmp != null) {
+                ivImage.visibility = View.VISIBLE
+                ivImage.setImageBitmap(bmp)
             } else {
                 ivImage.visibility = View.GONE
             }
-            tvContent.text = msg.content.ifBlank { "[图片]" }
+
+            if (!msg.attachmentName.isNullOrBlank()) {
+                tvAttachmentBadge.visibility = View.VISIBLE
+                val lenInfo = msg.attachmentText?.length?.let { " (${it}字)" }.orEmpty()
+                tvAttachmentBadge.text = "📄 ${msg.attachmentName}$lenInfo"
+            } else {
+                tvAttachmentBadge.visibility = View.GONE
+            }
+
+            tvContent.text = msg.content.ifBlank {
+                if (!msg.attachmentName.isNullOrBlank()) "[附带文档]" else "[图片]"
+            }
+
+            btnEdit.setOnClickListener { onEditResend(msg) }
+            btnCopy.setOnClickListener {
+                if (msg.content.isNotBlank()) onCopyText(msg.content)
+            }
+            btnDelete.setOnClickListener { onDeleteMessage(msg) }
         }
     }
 
@@ -119,6 +157,7 @@ class ChatAdapter(
         private val btnCopy: TextView = view.findViewById(R.id.btnCopy)
         private val btnCopyCode: TextView = view.findViewById(R.id.btnCopyCode)
         private val btnRegenerate: TextView = view.findViewById(R.id.btnRegenerate)
+        private val btnDelete: TextView = view.findViewById(R.id.btnDeleteMsg)
         private val tvMetaFooter: TextView = view.findViewById(R.id.tvMetaFooter)
 
         fun bind(msg: ChatMessage, isStreamPayload: Boolean) {
@@ -138,7 +177,7 @@ class ChatAdapter(
                 else Color.parseColor("#34D399")
             )
 
-            // Render MCP Tool Call Traces
+            // Render MCP Tool Call Traces (both direct client MCP and Open WebUI server-side MCP)
             if (msg.toolTraces.isNotEmpty()) {
                 toolTracesContainer.visibility = View.VISIBLE
                 toolTracesContainer.removeAllViews()
@@ -254,6 +293,7 @@ class ChatAdapter(
                     if (toCopy.isNotBlank()) onCopyText(toCopy)
                 }
                 btnRegenerate.setOnClickListener { onRegenerate(msg) }
+                btnDelete.setOnClickListener { onDeleteMessage(msg) }
             }
 
             val secStr = if (msg.elapsedMs > 0) String.format("%.1fs", msg.elapsedMs / 1000.0) else ""

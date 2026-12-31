@@ -10,8 +10,67 @@ data class ServerNode(
     val note: String = "",
     val models: List<String> = emptyList(),
     val lastLatencyMs: Long = -1L,
-    val enabled: Boolean = true
-)
+    val enabled: Boolean = true,
+    val nodeType: String = NODE_TYPE_OPENAI, // "openai" | "openwebui"
+    val email: String = "",
+    val password: String = "",
+    val modelToolIds: Map<String, List<String>> = emptyMap()
+) {
+    val isOpenWebUi: Boolean get() = nodeType.equals(NODE_TYPE_OPENWEBUI, ignoreCase = true)
+
+    companion object {
+        const val NODE_TYPE_OPENAI = "openai"
+        const val NODE_TYPE_OPENWEBUI = "openwebui"
+    }
+}
+
+data class AssistantPreset(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val icon: String = "🤖",
+    val prompt: String = "",
+    val builtIn: Boolean = false
+) {
+    companion object {
+        fun defaults(): List<AssistantPreset> = listOf(
+            AssistantPreset(
+                id = "default",
+                name = "默认原生",
+                icon = "🤖",
+                prompt = "",
+                builtIn = true
+            ),
+            AssistantPreset(
+                id = "sre",
+                name = "SRE 运维",
+                icon = "🛠️",
+                prompt = "你是资深 Linux / 网络 / HomeLab SRE 运维专家。回答简洁直接，给出可直接执行的排错命令与明确风险提示；若已启用 MCP 工具，优先调用工具核查真实状态再下结论。",
+                builtIn = true
+            ),
+            AssistantPreset(
+                id = "translator",
+                name = "中英互译",
+                icon = "🌐",
+                prompt = "你是专业母语级中英互译专家。自动识别输入语言并互译为地道、自然、准确的另一语言，不要多余解释，保留专有名词与代码格式。",
+                builtIn = true
+            ),
+            AssistantPreset(
+                id = "architect",
+                name = "代码架构",
+                icon = "💻",
+                prompt = "你是资深全栈与系统架构师。优先给出生产级、简洁、零冗余的可运行代码与核心原理说明，不做无意义的客套铺垫。",
+                builtIn = true
+            ),
+            AssistantPreset(
+                id = "summarizer",
+                name = "文档精炼",
+                icon = "📝",
+                prompt = "请用结构化要点提炼用户提供的文档、日志或网页内容：先给出一句话核心结论，再列出关键事实、风险项与可执行建议。",
+                builtIn = true
+            )
+        )
+    }
+}
 
 data class McpServerConfig(
     val id: String = UUID.randomUUID().toString(),
@@ -92,8 +151,11 @@ data class ChatMessage(
     var elapsedMs: Long = 0L,
     var error: String? = null,
     var thinkingExpanded: Boolean = false,
+    var imagePath: String? = null,
     var imageBase64: String? = null,
     var imageMimeType: String = "image/jpeg",
+    var attachmentName: String? = null,
+    var attachmentText: String? = null,
     val toolTraces: MutableList<ToolCallTrace> = mutableListOf(),
     val compareEntries: MutableList<CompareEntry> = mutableListOf()
 )
@@ -106,11 +168,14 @@ data class ChatSession(
     var selectedModelId: String = "",
     var compareMode: Boolean = false,
     var compareTargets: MutableList<String> = mutableListOf(),
+    var remoteChatId: String = "",
+    var remoteNodeId: String = "",
     val messages: MutableList<ChatMessage> = mutableListOf()
 )
 
 data class AppSettings(
     var systemPrompt: String = "",
+    var activePresetId: String = "default",
     var temperature: Double = 0.7,
     var maxTokens: Int = 4096,
     var contextTurns: Int = 12,

@@ -1,6 +1,7 @@
 package com.sixgod.localai.data
 
 import android.content.Context
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -9,10 +10,47 @@ import java.util.UUID
 class StorageRepository(context: Context) {
 
     private val appDir: File = context.filesDir
+    private val attachmentsDir: File = File(appDir, "attachments").apply { mkdirs() }
     private val nodesFile: File = File(appDir, "nodes.json")
     private val mcpFile: File = File(appDir, "mcp_servers.json")
+    private val presetsFile: File = File(appDir, "presets.json")
     private val sessionsFile: File = File(appDir, "sessions.json")
     private val settingsFile: File = File(appDir, "settings.json")
+
+    // ── Externalized Image Attachment Storage (keeps sessions.json lightweight) ──
+
+    fun saveImageBytes(bytes: ByteArray, ext: String = "jpg"): String {
+        attachmentsDir.mkdirs()
+        val file = File(attachmentsDir, "img_${UUID.randomUUID().toString().replace("-", "").take(16)}.$ext")
+        file.writeBytes(bytes)
+        return file.absolutePath
+    }
+
+    fun loadImageBase64(imagePath: String?, fallbackBase64: String?): String? {
+        if (!imagePath.isNullOrBlank()) {
+            val f = File(imagePath)
+            if (f.exists() && f.isFile) {
+                return runCatching { Base64.encodeToString(f.readBytes(), Base64.NO_WRAP) }.getOrNull()
+            }
+        }
+        return fallbackBase64?.takeIf { it.isNotBlank() }
+    }
+
+    fun deleteImageFile(imagePath: String?) {
+        if (imagePath.isNullOrBlank()) return
+        runCatching {
+            val f = File(imagePath)
+            if (f.exists() && f.canonicalPath.startsWith(attachmentsDir.canonicalPath)) {
+                f.delete()
+            }
+        }
+    }
+
+    fun cleanupSessionAttachments(session: ChatSession) {
+        session.messages.forEach { deleteImageFile(it.imagePath) }
+    }
+
+    // ── Nodes ──
 
     fun loadNodes(): MutableList<ServerNode> {
         if (!nodesFile.exists()) return mutableListOf()
@@ -53,6 +91,20 @@ class StorageRepository(context: Context) {
             }
             val url = obj.optString("baseUrl").trim()
             if (url.isBlank()) continue
+            val toolIdsMap = mutableMapOf<String, List<String>>()
+            obj.optJSONObject("modelToolIds")?.let { mapObj ->
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val tArr = mapObj.optJSONArray(k) ?: continue
+                    val list = mutableListOf<String>()
+                    for (t in 0 until tArr.length()) {
+                        val tid = tArr.optString(t)
+                        if (tid.isNotBlank()) list.add(tid)
+                    }
+                    if (list.isNotEmpty()) toolIdsMap[k] = list
+                }
+            }
             result.add(
                 ServerNode(
                     id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
@@ -62,7 +114,12 @@ class StorageRepository(context: Context) {
                     note = obj.optString("note", ""),
                     models = models,
                     lastLatencyMs = obj.optLong("lastLatencyMs", -1L),
-                    enabled = obj.optBoolean("enabled", true)
+                    enabled = obj.optBoolean("enabled", true),
+                    nodeType = obj.optString("nodeType", ServerNode.NODE_TYPE_OPENAI)
+                        .ifBlank { ServerNode.NODE_TYPE_OPENAI },
+                    email = obj.optString("email", ""),
+                    password = obj.optString("password", ""),
+                    modelToolIds = toolIdsMap
                 )
             )
         }
@@ -80,6 +137,18 @@ class StorageRepository(context: Context) {
             obj.put("note", n.note)
             obj.put("lastLatencyMs", n.lastLatencyMs)
             obj.put("enabled", n.enabled)
+            obj.put("nodeType", n.nodeType)
+            if (n.email.isNotBlank()) obj.put("email", n.email)
+            if (n.password.isNotBlank()) obj.put("password", n.password)
+            if (n.modelToolIds.isNotEmpty()) {
+                val mapObj = JSONObject()
+                n.modelToolIds.forEach { (k, v) ->
+                    val tArr = JSONArray()
+                    v.forEach { tArr.put(it) }
+                    mapObj.put(k, tArr)
+                }
+                obj.put("modelToolIds", mapObj)
+            }
             val modelsArr = JSONArray()
             n.models.forEach { modelsArr.put(it) }
             obj.put("models", modelsArr)
@@ -87,6 +156,49 @@ class StorageRepository(context: Context) {
         }
         return arr.toString(2)
     }
+
+    // ── Assistant Presets ──
+
+    fun loadPresets(): MutableList<AssistantPreset> {
+        val defaults = AssistantPreset.defaults().toMutableList()
+        if (!presetsFile.exists()) return defaults
+        return try {
+            val arr = JSONArray(presetsFile.readText(Charsets.UTF_8))
+            val custom = mutableListOf<AssistantPreset>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").trim()
+                if (name.isBlank()) continue
+                custom.add(
+                    AssistantPreset(
+                        id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                        name = name,
+                        icon = obj.optString("icon", "✨").ifBlank { "✨" },
+                        prompt = obj.optString("prompt", ""),
+                        builtIn = false
+                    )
+                )
+            }
+            (defaults + custom).toMutableList()
+        } catch (_: Exception) {
+            defaults
+        }
+    }
+
+    fun saveCustomPresets(allPresets: List<AssistantPreset>) {
+        val arr = JSONArray()
+        allPresets.filter { !it.builtIn }.forEach { p ->
+            arr.put(JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("icon", p.icon)
+                put("prompt", p.prompt)
+            })
+        }
+        atomicWrite(presetsFile, arr.toString(2))
+    }
+
+    // ── MCP Servers ──
 
     fun loadMcpServers(): MutableList<McpServerConfig> {
         if (!mcpFile.exists()) return mutableListOf()
@@ -139,12 +251,15 @@ class StorageRepository(context: Context) {
         atomicWrite(mcpFile, arr.toString(2))
     }
 
+    // ── Settings ──
+
     fun loadSettings(): AppSettings {
         if (!settingsFile.exists()) return AppSettings()
         return try {
             val obj = JSONObject(settingsFile.readText(Charsets.UTF_8))
             AppSettings(
                 systemPrompt = obj.optString("systemPrompt", ""),
+                activePresetId = obj.optString("activePresetId", "default").ifBlank { "default" },
                 temperature = obj.optDouble("temperature", 0.7),
                 maxTokens = obj.optInt("maxTokens", 4096),
                 contextTurns = obj.optInt("contextTurns", 12),
@@ -167,6 +282,7 @@ class StorageRepository(context: Context) {
     fun saveSettings(settings: AppSettings) {
         val obj = JSONObject()
         obj.put("systemPrompt", settings.systemPrompt)
+        obj.put("activePresetId", settings.activePresetId)
         obj.put("temperature", settings.temperature)
         obj.put("maxTokens", settings.maxTokens)
         obj.put("contextTurns", settings.contextTurns)
@@ -183,9 +299,12 @@ class StorageRepository(context: Context) {
         atomicWrite(settingsFile, obj.toString(2))
     }
 
+    // ── Sessions ──
+
     fun loadSessions(): MutableList<ChatSession> {
         if (!sessionsFile.exists()) return mutableListOf()
-        return try {
+        var migratedLegacyBase64 = false
+        val parsed = try {
             val arr = JSONArray(sessionsFile.readText(Charsets.UTF_8))
             val sessions = mutableListOf<ChatSession>()
             for (i in 0 until arr.length()) {
@@ -238,6 +357,15 @@ class StorageRepository(context: Context) {
                             )
                         )
                     }
+                    var imgPath = mObj.optString("imagePath").ifBlank { null }
+                    val legacyB64 = mObj.optString("imageBase64").ifBlank { null }
+                    if (imgPath == null && legacyB64 != null) {
+                        val bytes = runCatching { Base64.decode(legacyB64, Base64.DEFAULT) }.getOrNull()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            imgPath = saveImageBytes(bytes)
+                            migratedLegacyBase64 = true
+                        }
+                    }
                     msgs.add(
                         ChatMessage(
                             id = mObj.optString("id").ifBlank { UUID.randomUUID().toString() },
@@ -253,8 +381,11 @@ class StorageRepository(context: Context) {
                             elapsedMs = mObj.optLong("elapsedMs", 0L),
                             error = mObj.optString("error").ifBlank { null },
                             thinkingExpanded = false,
-                            imageBase64 = mObj.optString("imageBase64").ifBlank { null },
+                            imagePath = imgPath,
+                            imageBase64 = null,
                             imageMimeType = mObj.optString("imageMimeType", "image/jpeg"),
+                            attachmentName = mObj.optString("attachmentName").ifBlank { null },
+                            attachmentText = mObj.optString("attachmentText").ifBlank { null },
                             toolTraces = toolList,
                             compareEntries = compareList
                         )
@@ -275,6 +406,8 @@ class StorageRepository(context: Context) {
                         selectedModelId = obj.optString("selectedModelId", ""),
                         compareMode = obj.optBoolean("compareMode", false),
                         compareTargets = targets,
+                        remoteChatId = obj.optString("remoteChatId", ""),
+                        remoteNodeId = obj.optString("remoteNodeId", ""),
                         messages = msgs
                     )
                 )
@@ -283,11 +416,13 @@ class StorageRepository(context: Context) {
         } catch (_: Exception) {
             mutableListOf()
         }
+        if (migratedLegacyBase64) saveSessions(parsed)
+        return parsed
     }
 
     fun saveSessions(sessions: List<ChatSession>) {
         val arr = JSONArray()
-        sessions.take(60).forEach { s ->
+        sessions.take(80).forEach { s ->
             val obj = JSONObject()
             obj.put("id", s.id)
             obj.put("title", s.title)
@@ -295,6 +430,8 @@ class StorageRepository(context: Context) {
             obj.put("selectedNodeId", s.selectedNodeId)
             obj.put("selectedModelId", s.selectedModelId)
             obj.put("compareMode", s.compareMode)
+            if (s.remoteChatId.isNotBlank()) obj.put("remoteChatId", s.remoteChatId)
+            if (s.remoteNodeId.isNotBlank()) obj.put("remoteNodeId", s.remoteNodeId)
             val targetsArr = JSONArray()
             s.compareTargets.forEach { targetsArr.put(it) }
             obj.put("compareTargets", targetsArr)
@@ -312,9 +449,13 @@ class StorageRepository(context: Context) {
                 mObj.put("tokenCount", m.tokenCount)
                 mObj.put("elapsedMs", m.elapsedMs)
                 mObj.put("error", m.error ?: "")
-                if (!m.imageBase64.isNullOrBlank()) {
-                    mObj.put("imageBase64", m.imageBase64)
+                if (!m.imagePath.isNullOrBlank()) {
+                    mObj.put("imagePath", m.imagePath)
                     mObj.put("imageMimeType", m.imageMimeType)
+                }
+                if (!m.attachmentName.isNullOrBlank()) {
+                    mObj.put("attachmentName", m.attachmentName)
+                    mObj.put("attachmentText", m.attachmentText.orEmpty().take(48000))
                 }
                 val tArr = JSONArray()
                 m.toolTraces.forEach { tr ->
@@ -361,7 +502,8 @@ class StorageRepository(context: Context) {
             when (m.role) {
                 MessageRole.USER -> {
                     sb.append("## 用户\n\n")
-                    if (!m.imageBase64.isNullOrBlank()) sb.append("_[附带 1 张图片]_\n\n")
+                    if (!m.imagePath.isNullOrBlank() || !m.imageBase64.isNullOrBlank()) sb.append("_[附带 1 张图片]_\n\n")
+                    if (!m.attachmentName.isNullOrBlank()) sb.append("_[附带文档: ").append(m.attachmentName).append("]_\n\n")
                     sb.append(m.content).append("\n\n")
                 }
                 MessageRole.ASSISTANT -> {

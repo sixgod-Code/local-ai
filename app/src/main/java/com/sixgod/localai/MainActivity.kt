@@ -1,27 +1,34 @@
 package com.sixgod.localai
 
+import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
-import android.util.Base64
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -33,6 +40,8 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.sixgod.localai.core.RustCore
 import com.sixgod.localai.data.AppSettings
+import com.sixgod.localai.data.AssistantPreset
+import com.sixgod.localai.data.AttachmentExtractor
 import com.sixgod.localai.data.ChatMessage
 import com.sixgod.localai.data.ChatSession
 import com.sixgod.localai.data.CompareEntry
@@ -45,6 +54,8 @@ import com.sixgod.localai.network.ApiMessage
 import com.sixgod.localai.network.McpClient
 import com.sixgod.localai.network.McpToolSpec
 import com.sixgod.localai.network.OpenAiClient
+import com.sixgod.localai.network.OpenWebUiClient
+import com.sixgod.localai.service.GenerationService
 import com.sixgod.localai.ui.ChatAdapter
 import com.sixgod.localai.ui.GuideSheet
 import com.sixgod.localai.ui.ModelPickerSheet
@@ -63,6 +74,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Collections
 import kotlin.coroutines.resume
 import kotlin.math.max
@@ -72,10 +84,12 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var repo: StorageRepository
     private val client = OpenAiClient()
+    private val openWebUiClient = OpenWebUiClient()
     private val mcpClient = McpClient()
 
     private val nodes = mutableListOf<ServerNode>()
     private val mcpServers = mutableListOf<McpServerConfig>()
+    private val presets = mutableListOf<AssistantPreset>()
     private val sessions = mutableListOf<ChatSession>()
     private lateinit var settings: AppSettings
     private lateinit var currentSession: ChatSession
@@ -92,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnCompareToggle: TextView
     private lateinit var btnThinkToggle: TextView
     private lateinit var btnMcpToggle: TextView
+    private lateinit var btnAssistantPreset: TextView
+    private lateinit var btnDrawerCloudSync: MaterialButton
     private lateinit var tvModeBanner: TextView
     private lateinit var etInput: EditText
     private lateinit var etSearchSessions: EditText
@@ -108,17 +124,46 @@ class MainActivity : AppCompatActivity() {
     private var activeJob: Job? = null
     private var isGenerating = false
     private var currentGenId = 0L
+    private var lastNotifUpdateMs = 0L
 
-    private var pendingImageBase64: String? = null
+    private var pendingImageBytes: ByteArray? = null
     private var pendingImageBitmap: Bitmap? = null
+    private var pendingAttachmentName: String? = null
+    private var pendingAttachmentText: String? = null
+    private var cameraPhotoUri: Uri? = null
     private var searchQuery: String = ""
+
+    private val notificationCancelReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == GenerationService.ACTION_USER_CANCEL) {
+                cancelActiveGeneration()
+            }
+        }
+    }
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional: foreground service still runs cleanly */ }
 
     private val imagePickerLauncher = registerForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        if (uri != null) {
+        if (uri != null) scope.launch { attachImageFromUri(uri) }
+    }
+
+    private val cameraLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { ok: Boolean ->
+        val uri = cameraPhotoUri
+        if (ok && uri != null) {
             scope.launch { attachImageFromUri(uri) }
         }
+    }
+
+    private val documentPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) scope.launch { attachDocumentFromUri(uri) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,6 +173,7 @@ class MainActivity : AppCompatActivity() {
         repo = StorageRepository(this)
         nodes.addAll(repo.loadNodes())
         mcpServers.addAll(repo.loadMcpServers())
+        presets.addAll(repo.loadPresets())
         settings = repo.loadSettings()
         sessions.addAll(repo.loadSessions())
 
@@ -142,11 +188,14 @@ class MainActivity : AppCompatActivity() {
         bindViews()
         applySafeSystemInsets()
         setupListeners()
+        registerCancelReceiver()
         refreshAllUi()
 
         if (nodes.any { it.enabled && it.models.isEmpty() }) {
             syncAllNodesSilently()
         }
+
+        handleShareIntent(intent)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -160,23 +209,23 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         val activeId = currentSession.id
         settings = repo.loadSettings()
         val freshSessions = repo.loadSessions()
-        if (freshSessions.isNotEmpty()) {
+        if (freshSessions.isNotEmpty() && !isGenerating) {
             sessions.clear()
             sessions.addAll(freshSessions)
             currentSession = sessions.firstOrNull { it.id == activeId } ?: sessions.first()
             ensureValidModelSelection()
-            chatAdapter = ChatAdapter(
-                messages = currentSession.messages,
-                onCopyText = { text -> copyToClipboard(text) },
-                onRegenerate = { msg -> regenerateFrom(msg) },
-                onAdoptCompareEntry = { msg, entry -> adoptCompareEntry(msg, entry) }
-            )
-            rvMessages.adapter = chatAdapter
+            attachChatAdapter()
             refreshAllUi()
             if (currentSession.messages.isNotEmpty()) {
                 rvMessages.scrollToPosition(currentSession.messages.lastIndex)
@@ -185,9 +234,77 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(notificationCancelReceiver) }
         cancelActiveGeneration()
+        GenerationService.stop(this)
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun registerCancelReceiver() {
+        val filter = IntentFilter(GenerationService.ACTION_USER_CANCEL)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(notificationCancelReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(notificationCancelReceiver, filter)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_SEND) return
+        val mime = intent.type.orEmpty().lowercase()
+        startNewSession()
+        when {
+            mime.startsWith("text/") -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+                val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().trim()
+                val combined = listOf(subject, sharedText).filter { it.isNotBlank() }.joinToString("\n")
+                if (combined.isNotBlank()) {
+                    etInput.setText("请帮我分析/总结以下内容：\n\n$combined")
+                    etInput.setSelection(etInput.text.length)
+                    Toast.makeText(this, "已接收系统分享文本，点击发送即可提问", Toast.LENGTH_SHORT).show()
+                }
+            }
+            mime.startsWith("image/") -> {
+                val uri = getSharedStreamUri(intent)
+                if (uri != null) {
+                    scope.launch {
+                        attachImageFromUri(uri)
+                        Toast.makeText(this@MainActivity, "已接收分享图片，可输入问题后发送", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            else -> {
+                val uri = getSharedStreamUri(intent)
+                if (uri != null) {
+                    scope.launch {
+                        attachDocumentFromUri(uri)
+                        Toast.makeText(this@MainActivity, "已接收分享文档，输入指令后即可分析", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        intent.action = Intent.ACTION_MAIN
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getSharedStreamUri(intent: Intent): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
     }
 
     private fun applySafeSystemInsets() {
@@ -208,6 +325,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun attachChatAdapter() {
+        chatAdapter = ChatAdapter(
+            messages = currentSession.messages,
+            onCopyText = { text -> copyToClipboard(text) },
+            onEditResend = { msg -> showEditAndResendDialog(msg) },
+            onDeleteMessage = { msg -> deleteSingleMessage(msg) },
+            onRegenerate = { msg -> regenerateFrom(msg) },
+            onAdoptCompareEntry = { msg, entry -> adoptCompareEntry(msg, entry) }
+        )
+        rvMessages.adapter = chatAdapter
+    }
+
     private fun bindViews() {
         drawerLayout = findViewById(R.id.drawerLayout)
         rvMessages = findViewById(R.id.rvMessages)
@@ -221,6 +350,8 @@ class MainActivity : AppCompatActivity() {
         btnCompareToggle = findViewById(R.id.btnCompareToggle)
         btnThinkToggle = findViewById(R.id.btnThinkToggle)
         btnMcpToggle = findViewById(R.id.btnMcpToggle)
+        btnAssistantPreset = findViewById(R.id.btnAssistantPreset)
+        btnDrawerCloudSync = findViewById(R.id.btnDrawerCloudSync)
         tvModeBanner = findViewById(R.id.tvModeBanner)
         etInput = findViewById(R.id.etInput)
         etSearchSessions = findViewById(R.id.etSearchSessions)
@@ -232,20 +363,14 @@ class MainActivity : AppCompatActivity() {
         tvWelcomeEngine.text = if (RustCore.isNativeLoaded) {
             "🦀 ${RustCore.engineVersion()} · 文本 / 视觉 / 语音 / MCP / PK"
         } else {
-            "⚡ Local AI v2.0 · 文本 / 视觉 / 语音 / MCP / PK"
+            "⚡ Local AI v2.1 · 文本 / 视觉 / 语音 / MCP / PK"
         }
 
         layoutManager = LinearLayoutManager(this).apply { stackFromEnd = false }
         rvMessages.layoutManager = layoutManager
         (rvMessages.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
 
-        chatAdapter = ChatAdapter(
-            messages = currentSession.messages,
-            onCopyText = { text -> copyToClipboard(text) },
-            onRegenerate = { msg -> regenerateFrom(msg) },
-            onAdoptCompareEntry = { msg, entry -> adoptCompareEntry(msg, entry) }
-        )
-        rvMessages.adapter = chatAdapter
+        attachChatAdapter()
 
         rvSessions.layoutManager = LinearLayoutManager(this)
         sessionAdapter = SessionAdapter(
@@ -286,6 +411,7 @@ class MainActivity : AppCompatActivity() {
             startNewSession()
             drawerLayout.closeDrawer(GravityCompat.START)
         }
+        btnDrawerCloudSync.setOnClickListener { syncCloudSessions() }
         findViewById<ImageButton>(R.id.btnSettings).setOnClickListener { openSettings() }
         findViewById<MaterialButton>(R.id.btnDrawerGuide).setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
@@ -320,8 +446,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnMcpToggle.setOnClickListener {
+            val activeNode = nodes.firstOrNull { it.id == currentSession.selectedNodeId }
+            if (activeNode?.isOpenWebUi == true) {
+                val tCount = activeNode.modelToolIds[currentSession.selectedModelId]?.size ?: 0
+                Toast.makeText(
+                    this,
+                    if (tCount > 0) "当前 Open WebUI 节点已由服务端自动托管 $tCount 组内网 MCP 工具"
+                    else "当前 Open WebUI 模型未绑定服务端 MCP 工具",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
             if (mcpServers.none { it.enabled }) {
-                Toast.makeText(this, "请先在设置里添加一个 MCP 服务器", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请先在设置里添加一个 MCP 服务器，或改用 Open WebUI 模式节点", Toast.LENGTH_SHORT).show()
                 openSettings()
                 return@setOnClickListener
             }
@@ -330,12 +467,14 @@ class MainActivity : AppCompatActivity() {
             refreshHeaderAndBanner()
         }
 
+        btnAssistantPreset.setOnClickListener { openAssistantPresetPicker() }
+
         findViewById<ImageButton>(R.id.btnAttachImage).setOnClickListener {
-            imagePickerLauncher.launch("image/*")
+            showAttachmentMenu()
         }
 
         findViewById<TextView>(R.id.btnRemoveImage).setOnClickListener {
-            clearPendingImage()
+            clearPendingAttachments()
         }
 
         findViewById<ImageButton>(R.id.btnVoiceCall).setOnClickListener { openVoiceCall() }
@@ -369,6 +508,32 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.btnWelcomeGuide).setOnClickListener { openGuide() }
     }
 
+    // ── Attachments: Camera + Gallery + Document (TXT/Code/Log/PDF) ──
+
+    private fun showAttachmentMenu() {
+        val items = arrayOf("📷 拍照识图", "🖼️ 从相册选图", "📄 上传文档 (TXT / 日志 / 代码 / PDF)")
+        MaterialAlertDialogBuilder(this)
+            .setTitle("添加附件")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> launchCameraCapture()
+                    1 -> imagePickerLauncher.launch("image/*")
+                    2 -> documentPickerLauncher.launch(arrayOf("text/*", "application/pdf", "application/json", "*/*"))
+                }
+            }
+            .show()
+    }
+
+    private fun launchCameraCapture() {
+        val dir = File(cacheDir, "images").apply { mkdirs() }
+        val file = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        cameraPhotoUri = uri
+        runCatching { cameraLauncher.launch(uri) }.onFailure {
+            Toast.makeText(this, "无法调用相机: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private suspend fun attachImageFromUri(uri: Uri) {
         val result = withContext(Dispatchers.IO) {
             runCatching {
@@ -386,9 +551,7 @@ class MainActivity : AppCompatActivity() {
                     } else orig
                     val baos = ByteArrayOutputStream()
                     resized.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                    val bytes = baos.toByteArray()
-                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    Triple(resized, b64, bytes.size)
+                    resized to baos.toByteArray()
                 }
             }.getOrNull()
         }
@@ -397,16 +560,223 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pendingImageBitmap = result.first
-        pendingImageBase64 = result.second
-        ivAttachedPreview.setImageBitmap(result.first)
-        tvAttachedMeta.text = "已附加图片 (${result.third / 1024} KB · 视觉模型直接识图)"
-        layoutImagePreview.visibility = View.VISIBLE
+        pendingImageBytes = result.second
+        updateAttachmentPreview()
     }
 
-    private fun clearPendingImage() {
-        pendingImageBase64 = null
+    private suspend fun attachDocumentFromUri(uri: Uri) {
+        Toast.makeText(this, "正在解析文档…", Toast.LENGTH_SHORT).show()
+        val res = withContext(Dispatchers.IO) { AttachmentExtractor.extract(this@MainActivity, uri) }
+        if (res.error != null) {
+            Toast.makeText(this, res.error, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (res.renderedJpegBytes != null && res.renderedBitmap != null) {
+            pendingImageBitmap = res.renderedBitmap
+            pendingImageBytes = res.renderedJpegBytes
+            pendingAttachmentName = res.displayName
+            pendingAttachmentText = null
+            Toast.makeText(this, "扫描版 PDF 已转为高清首页图供视觉模型识别", Toast.LENGTH_SHORT).show()
+        } else {
+            pendingAttachmentName = res.displayName
+            pendingAttachmentText = res.extractedText
+        }
+        updateAttachmentPreview()
+    }
+
+    private fun updateAttachmentPreview() {
+        val hasImg = pendingImageBytes != null
+        val hasDoc = !pendingAttachmentName.isNullOrBlank()
+        if (!hasImg && !hasDoc) {
+            layoutImagePreview.visibility = View.GONE
+            return
+        }
+        layoutImagePreview.visibility = View.VISIBLE
+        if (hasImg && pendingImageBitmap != null) {
+            ivAttachedPreview.visibility = View.VISIBLE
+            ivAttachedPreview.setImageBitmap(pendingImageBitmap)
+        } else {
+            ivAttachedPreview.visibility = View.GONE
+        }
+        val parts = mutableListOf<String>()
+        if (hasImg) parts.add("🖼️ 图片 (${(pendingImageBytes?.size ?: 0) / 1024} KB)")
+        if (hasDoc) {
+            val chars = pendingAttachmentText?.length ?: 0
+            parts.add(if (chars > 0) "📄 $pendingAttachmentName ($chars 字)" else "📄 $pendingAttachmentName")
+        }
+        tvAttachedMeta.text = parts.joinToString(" · ")
+    }
+
+    private fun clearPendingAttachments() {
+        pendingImageBytes = null
         pendingImageBitmap = null
+        pendingAttachmentName = null
+        pendingAttachmentText = null
         layoutImagePreview.visibility = View.GONE
+    }
+
+    // ── Assistant Role Presets ──
+
+    private fun activePreset(): AssistantPreset {
+        return presets.firstOrNull { it.id == settings.activePresetId } ?: presets.first()
+    }
+
+    private fun openAssistantPresetPicker() {
+        val labels = presets.map { "${it.icon} ${it.name}" } + "+ 新建自定义角色"
+        MaterialAlertDialogBuilder(this)
+            .setTitle("切换助手角色")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == presets.size) {
+                    showCreatePresetDialog()
+                } else {
+                    val chosen = presets[which]
+                    settings.activePresetId = chosen.id
+                    settings.systemPrompt = chosen.prompt
+                    repo.saveSettings(settings)
+                    refreshHeaderAndBanner()
+                    Toast.makeText(this, "已切换：${chosen.icon} ${chosen.name}", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
+    }
+
+    private fun showCreatePresetDialog() {
+        val dp = resources.displayMetrics.density
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (4 * dp).toInt())
+        }
+        val etName = EditText(this).apply {
+            hint = "角色名称（如：英语口语私教）"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+        }
+        val etPrompt = EditText(this).apply {
+            hint = "系统提示词（定义语气、专业领域与输出格式）"
+            minLines = 3
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+        }
+        layout.addView(etName)
+        layout.addView(etPrompt)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("新建助手角色")
+            .setView(layout)
+            .setPositiveButton("保存并启用") { _, _ ->
+                val name = etName.text.toString().trim()
+                val prompt = etPrompt.text.toString().trim()
+                if (name.isBlank() || prompt.isBlank()) {
+                    Toast.makeText(this, "名称和提示词不能为空", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val created = AssistantPreset(name = name, icon = "✨", prompt = prompt, builtIn = false)
+                presets.add(created)
+                repo.saveCustomPresets(presets)
+                settings.activePresetId = created.id
+                settings.systemPrompt = created.prompt
+                repo.saveSettings(settings)
+                refreshHeaderAndBanner()
+                Toast.makeText(this, "已启用自定义角色：${created.name}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ── Message Actions: Edit & Resend / Delete Single ──
+
+    private fun showEditAndResendDialog(msg: ChatMessage) {
+        if (isGenerating) {
+            Toast.makeText(this, "请先停止当前生成", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val idx = currentSession.messages.indexOfFirst { it.id == msg.id }
+        if (idx < 0) return
+        val input = EditText(this).apply {
+            setText(msg.content)
+            setTextColor(Color.WHITE)
+            minLines = 2
+            setSelection(text.length)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("编辑并重新发送")
+            .setView(input)
+            .setPositiveButton("重发") { _, _ ->
+                val newText = input.text.toString().trim()
+                if (newText.isBlank()) return@setPositiveButton
+                msg.content = newText
+                // Truncate everything after this edited user message
+                while (currentSession.messages.size > idx + 1) {
+                    val removed = currentSession.messages.removeAt(currentSession.messages.lastIndex)
+                    repo.deleteImageFile(removed.imagePath)
+                }
+                if (idx == 0) currentSession.title = newText.replace('\n', ' ').take(22)
+                chatAdapter.notifyDataSetChanged()
+                repo.saveSessions(sessions)
+                triggerActiveModelGeneration()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun deleteSingleMessage(msg: ChatMessage) {
+        if (isGenerating) {
+            Toast.makeText(this, "请先停止当前生成", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val idx = currentSession.messages.indexOfFirst { it.id == msg.id }
+        if (idx < 0) return
+        val removed = currentSession.messages.removeAt(idx)
+        repo.deleteImageFile(removed.imagePath)
+        chatAdapter.notifyItemRemoved(idx)
+        repo.saveSessions(sessions)
+        refreshAllUi()
+    }
+
+    // ── Cloud Sync (Open WebUI) ──
+
+    private fun syncCloudSessions() {
+        val owuiNodes = nodes.filter { it.enabled && it.isOpenWebUi }
+        if (owuiNodes.isEmpty()) {
+            Toast.makeText(this, "未配置 Open WebUI 模式节点", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在拉取 Open WebUI 云端历史…", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            var addedCount = 0
+            var updatedCount = 0
+            var lastErr: String? = null
+            for (node in owuiNodes) {
+                val (remoteList, err) = openWebUiClient.pullRecentSessions(node, limit = 12)
+                if (err != null) {
+                    lastErr = err
+                    continue
+                }
+                for (remote in remoteList) {
+                    val existingIdx = sessions.indexOfFirst {
+                        it.remoteChatId.isNotBlank() && it.remoteChatId == remote.remoteChatId
+                    }
+                    if (existingIdx >= 0) {
+                        if (remote.messages.size >= sessions[existingIdx].messages.size) {
+                            sessions[existingIdx] = remote.copy(id = sessions[existingIdx].id)
+                            updatedCount++
+                        }
+                    } else {
+                        sessions.add(remote)
+                        addedCount++
+                    }
+                }
+            }
+            sessions.sortByDescending { it.updatedAt }
+            repo.saveSessions(sessions)
+            refreshAllUi()
+            val msg = when {
+                addedCount + updatedCount > 0 -> "云端同步完成：新增 $addedCount 条，更新 $updatedCount 条"
+                lastErr != null -> "云端同步失败: $lastErr"
+                else -> "云端暂无历史会话"
+            }
+            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun filteredSessions(): List<ChatSession> {
@@ -487,6 +857,7 @@ class MainActivity : AppCompatActivity() {
             context = this,
             scope = scope,
             client = client,
+            openWebUiClient = openWebUiClient,
             mcpClient = mcpClient,
             repo = repo,
             nodes = nodes,
@@ -513,7 +884,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startNewSession() {
         if (isGenerating) cancelActiveGeneration()
-        clearPendingImage()
+        clearPendingAttachments()
         val s = createFreshSession()
         sessions.add(0, s)
         switchSession(s)
@@ -524,13 +895,7 @@ class MainActivity : AppCompatActivity() {
         if (isGenerating) cancelActiveGeneration()
         currentSession = session
         ensureValidModelSelection()
-        chatAdapter = ChatAdapter(
-            messages = currentSession.messages,
-            onCopyText = { text -> copyToClipboard(text) },
-            onRegenerate = { msg -> regenerateFrom(msg) },
-            onAdoptCompareEntry = { msg, entry -> adoptCompareEntry(msg, entry) }
-        )
-        rvMessages.adapter = chatAdapter
+        attachChatAdapter()
         refreshAllUi()
         if (currentSession.messages.isNotEmpty()) {
             rvMessages.scrollToPosition(currentSession.messages.lastIndex)
@@ -572,10 +937,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteSessionNow(session: ChatSession) {
+        repo.cleanupSessionAttachments(session)
         if (sessions.size <= 1) {
             if (isGenerating) cancelActiveGeneration()
             currentSession.messages.clear()
             currentSession.title = "新对话"
+            currentSession.remoteChatId = ""
+            currentSession.remoteNodeId = ""
             currentSession.updatedAt = System.currentTimeMillis()
             repo.saveSessions(sessions)
             chatAdapter.notifyDataSetChanged()
@@ -611,17 +979,20 @@ class MainActivity : AppCompatActivity() {
         refreshHeaderAndBanner()
         val totalModels = nodes.filter { it.enabled }.sumOf { it.models.size }
         val enabledMcp = mcpServers.count { it.enabled }
+        val hasOwui = nodes.any { it.enabled && it.isOpenWebUi }
+        btnDrawerCloudSync.visibility = if (hasOwui) View.VISIBLE else View.GONE
         tvDrawerStats.text = "${nodes.count { it.enabled }} 节点 · $totalModels 模型 · $enabledMcp MCP"
         tvWelcomeSummary.text = if (totalModels > 0) {
             "已接入 ${nodes.count { it.enabled }} 台节点 · 共 $totalModels 个模型 · 零第三方私密运行"
         } else {
-            "请先点右上角 ⚙ 添加 OpenAI 兼容节点，或导入 JSON 配置"
+            "请先点右上角 ⚙ 添加 OpenAI / Open WebUI 节点，或导入 JSON 配置"
         }
         emptyState.visibility = if (currentSession.messages.isEmpty()) View.VISIBLE else View.GONE
         sessionAdapter.update(filteredSessions(), currentSession.id)
     }
 
     private fun refreshHeaderAndBanner() {
+        val activeNode = nodes.firstOrNull { it.id == currentSession.selectedNodeId }
         if (currentSession.compareMode) {
             btnCompareToggle.setBackgroundResource(R.drawable.bg_pill_active)
             btnCompareToggle.setTextColor(Color.parseColor("#FBBF24"))
@@ -631,14 +1002,14 @@ class MainActivity : AppCompatActivity() {
                 .map { it.substringAfter("::") }
                 .joinToString(" vs ")
                 .ifBlank { "点击选择 2–3 个 PK 模型" }
-            tvModeBanner.text = "PK 并发 $count 路"
+            tvModeBanner.text = "PK $count 路"
         } else {
             btnCompareToggle.setBackgroundResource(R.drawable.bg_pill)
             btnCompareToggle.setTextColor(Color.parseColor("#94A3B8"))
-            val node = nodes.firstOrNull { it.id == currentSession.selectedNodeId }
             tvCurrentModel.text = currentSession.selectedModelId.ifBlank { "点击选择模型" }
-            tvCurrentNode.text = node?.name ?: "未配置节点 · 点右上角 ⚙"
-            tvModeBanner.text = if (settings.systemPrompt.isNotBlank()) "自定义提示词" else "T=${settings.temperature} · ${settings.contextTurns}轮"
+            val owuiTag = if (activeNode?.isOpenWebUi == true) " · OpenWebUI" else ""
+            tvCurrentNode.text = if (activeNode != null) "${activeNode.name}$owuiTag" else "未配置节点 · 点右上角 ⚙"
+            tvModeBanner.text = "T=${settings.temperature}"
         }
 
         if (settings.enableThinking) {
@@ -651,15 +1022,38 @@ class MainActivity : AppCompatActivity() {
             btnThinkToggle.setTextColor(Color.parseColor("#94A3B8"))
         }
 
-        val activeMcpCount = mcpServers.count { it.enabled }
-        if (settings.enableMcpTools && activeMcpCount > 0) {
-            btnMcpToggle.text = "MCP: 开 ($activeMcpCount)"
-            btnMcpToggle.setBackgroundResource(R.drawable.bg_pill_active)
-            btnMcpToggle.setTextColor(Color.parseColor("#C084FC"))
+        if (activeNode?.isOpenWebUi == true) {
+            val srvTools = activeNode.modelToolIds[currentSession.selectedModelId]?.size ?: 0
+            if (srvTools > 0) {
+                btnMcpToggle.text = "服务端MCP"
+                btnMcpToggle.setBackgroundResource(R.drawable.bg_pill_active)
+                btnMcpToggle.setTextColor(Color.parseColor("#34D399"))
+            } else {
+                btnMcpToggle.text = "OpenWebUI"
+                btnMcpToggle.setBackgroundResource(R.drawable.bg_pill)
+                btnMcpToggle.setTextColor(Color.parseColor("#38BDF8"))
+            }
         } else {
-            btnMcpToggle.text = "MCP: 关"
-            btnMcpToggle.setBackgroundResource(R.drawable.bg_pill)
-            btnMcpToggle.setTextColor(Color.parseColor("#94A3B8"))
+            val activeMcpCount = mcpServers.count { it.enabled }
+            if (settings.enableMcpTools && activeMcpCount > 0) {
+                btnMcpToggle.text = "MCP: 开 ($activeMcpCount)"
+                btnMcpToggle.setBackgroundResource(R.drawable.bg_pill_active)
+                btnMcpToggle.setTextColor(Color.parseColor("#C084FC"))
+            } else {
+                btnMcpToggle.text = "MCP: 关"
+                btnMcpToggle.setBackgroundResource(R.drawable.bg_pill)
+                btnMcpToggle.setTextColor(Color.parseColor("#94A3B8"))
+            }
+        }
+
+        val preset = activePreset()
+        btnAssistantPreset.text = "${preset.icon} ${preset.name}"
+        if (preset.id != "default") {
+            btnAssistantPreset.setBackgroundResource(R.drawable.bg_pill_active)
+            btnAssistantPreset.setTextColor(Color.parseColor("#FBBF24"))
+        } else {
+            btnAssistantPreset.setBackgroundResource(R.drawable.bg_pill)
+            btnAssistantPreset.setTextColor(Color.parseColor("#94A3B8"))
         }
 
         btnSend.setBackgroundResource(if (isGenerating) R.drawable.bg_stop_btn else R.drawable.bg_send_btn)
@@ -670,14 +1064,27 @@ class MainActivity : AppCompatActivity() {
         val list = mutableListOf<ApiMessage>()
         currentSession.messages.forEach { m ->
             when (m.role) {
-                MessageRole.USER -> list.add(
-                    ApiMessage(
-                        role = "user",
-                        content = m.content,
-                        imageBase64 = m.imageBase64,
-                        imageMimeType = m.imageMimeType
+                MessageRole.USER -> {
+                    val combinedText = if (!m.attachmentText.isNullOrBlank()) {
+                        buildString {
+                            if (m.content.isNotBlank()) append(m.content).append("\n\n")
+                            append("【附带文档: ${m.attachmentName ?: "附件"}】\n```\n")
+                            append(m.attachmentText)
+                            append("\n```")
+                        }
+                    } else {
+                        m.content
+                    }
+                    val imgB64 = repo.loadImageBase64(m.imagePath, m.imageBase64)
+                    list.add(
+                        ApiMessage(
+                            role = "user",
+                            content = combinedText,
+                            imageBase64 = imgB64,
+                            imageMimeType = m.imageMimeType
+                        )
                     )
-                )
+                }
                 MessageRole.ASSISTANT -> {
                     if (m.content.isNotBlank()) list.add(ApiMessage("assistant", m.content))
                 }
@@ -694,8 +1101,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendCurrentInput() {
         val text = etInput.text.toString().trim()
-        val imgB64 = pendingImageBase64
-        if (text.isEmpty() && imgB64.isNullOrBlank()) return
+        val imgBytes = pendingImageBytes
+        val docName = pendingAttachmentName
+        val docText = pendingAttachmentText
+        if (text.isEmpty() && imgBytes == null && docText.isNullOrBlank()) return
 
         if (currentSession.compareMode) {
             val targets = resolveCompareTargets()
@@ -705,8 +1114,14 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             etInput.setText("")
-            clearPendingImage()
-            appendUserMessage(text.ifBlank { "请分析这张图片" }, imgB64)
+            clearPendingAttachments()
+            val savedPath = imgBytes?.let { repo.saveImageBytes(it) }
+            val fallbackLabel = when {
+                !docName.isNullOrBlank() -> "请阅读并分析附带文档「$docName」"
+                savedPath != null -> "请分析这张图片"
+                else -> text
+            }
+            appendUserMessage(text.ifBlank { fallbackLabel }, savedPath, docName, docText)
             launchCompareGeneration(targets)
         } else {
             val node = nodes.firstOrNull { it.id == currentSession.selectedNodeId && it.enabled }
@@ -717,13 +1132,35 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             etInput.setText("")
-            clearPendingImage()
-            appendUserMessage(text.ifBlank { "请分析这张图片" }, imgB64)
+            clearPendingAttachments()
+            val savedPath = imgBytes?.let { repo.saveImageBytes(it) }
+            val fallbackLabel = when {
+                !docName.isNullOrBlank() -> "请阅读并分析附带文档「$docName」"
+                savedPath != null -> "请分析这张图片"
+                else -> text
+            }
+            appendUserMessage(text.ifBlank { fallbackLabel }, savedPath, docName, docText)
             launchSingleGeneration(node, modelId)
         }
     }
 
-    private fun appendUserMessage(text: String, imageBase64: String?) {
+    private fun triggerActiveModelGeneration() {
+        if (currentSession.compareMode) {
+            val targets = resolveCompareTargets()
+            if (targets.size >= 2) launchCompareGeneration(targets)
+        } else {
+            val node = nodes.firstOrNull { it.id == currentSession.selectedNodeId && it.enabled }
+            val modelId = currentSession.selectedModelId
+            if (node != null && modelId.isNotBlank()) launchSingleGeneration(node, modelId)
+        }
+    }
+
+    private fun appendUserMessage(
+        text: String,
+        imagePath: String?,
+        attachmentName: String?,
+        attachmentText: String?
+    ) {
         if (currentSession.messages.isEmpty()) {
             currentSession.title = text.replace('\n', ' ').take(22)
         }
@@ -731,7 +1168,9 @@ class MainActivity : AppCompatActivity() {
             ChatMessage(
                 role = MessageRole.USER,
                 content = text,
-                imageBase64 = imageBase64
+                imagePath = imagePath,
+                attachmentName = attachmentName,
+                attachmentText = attachmentText
             )
         )
         currentSession.updatedAt = System.currentTimeMillis()
@@ -758,7 +1197,16 @@ class MainActivity : AppCompatActivity() {
             cont.invokeOnCancellation { dlg.dismiss() }
         }
 
+    private fun maybeUpdateForegroundNotif(status: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastNotifUpdateMs > 1500L) {
+            lastNotifUpdateMs = now
+            GenerationService.update(this, status)
+        }
+    }
+
     private fun launchSingleGeneration(node: ServerNode, modelId: String) {
+        requestNotificationPermissionIfNeeded()
         val genId = ++currentGenId
         val targetSession = currentSession
         val history = buildHistoryForApi()
@@ -776,8 +1224,71 @@ class MainActivity : AppCompatActivity() {
 
         isGenerating = true
         refreshHeaderAndBanner()
+        GenerationService.start(this, "$modelId · 连接中…")
 
         activeJob = scope.launch {
+            if (node.isOpenWebUi) {
+                openWebUiClient.streamChat(
+                    node = node,
+                    modelId = modelId,
+                    session = targetSession,
+                    history = history,
+                    settings = settings,
+                    onTokenRefreshed = { newToken ->
+                        val idx = nodes.indexOfFirst { it.id == node.id }
+                        if (idx >= 0) {
+                            nodes[idx] = nodes[idx].copy(apiKey = newToken)
+                            repo.saveNodes(nodes)
+                        }
+                    },
+                    onRemoteChatLinked = { remoteId ->
+                        targetSession.remoteChatId = remoteId
+                        targetSession.remoteNodeId = node.id
+                        repo.saveSessions(sessions)
+                    },
+                    onToolTraceUpdate = { trace ->
+                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
+                        val existingIdx = assistantMsg.toolTraces.indexOfFirst { it.id == trace.id }
+                        if (existingIdx >= 0) assistantMsg.toolTraces[existingIdx] = trace
+                        else assistantMsg.toolTraces.add(trace)
+                        chatAdapter.notifyItemChanged(msgIndex)
+                        scrollToBottom(force = false)
+                    },
+                    onCallCreated = { call -> activeCalls.add(call) },
+                    onProgress = { progress ->
+                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
+                        assistantMsg.content = progress.content
+                        assistantMsg.thinking = progress.thinking
+                        assistantMsg.statusText = progress.statusText
+                        assistantMsg.tokensPerSec = progress.tokensPerSec
+                        assistantMsg.tokenCount = progress.tokenCount
+                        assistantMsg.elapsedMs = progress.elapsedMs
+                        chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
+                        scrollToBottom(force = false)
+                        maybeUpdateForegroundNotif("$modelId · ${progress.statusText}")
+                    },
+                    onComplete = { progress ->
+                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
+                        assistantMsg.content = progress.content
+                        assistantMsg.thinking = progress.thinking
+                        assistantMsg.statusText = progress.statusText
+                        assistantMsg.tokensPerSec = progress.tokensPerSec
+                        assistantMsg.tokenCount = progress.tokenCount
+                        assistantMsg.elapsedMs = progress.elapsedMs
+                        assistantMsg.isStreaming = false
+                        finishGeneration(genId, msgIndex)
+                    },
+                    onError = { err ->
+                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
+                        assistantMsg.error = err
+                        assistantMsg.isStreaming = false
+                        finishGeneration(genId, msgIndex)
+                    }
+                )
+                return@launch
+            }
+
+            // Standard direct OpenAI /v1 + optional Client-Side Streamable HTTP MCP
             val activeTools = mutableListOf<McpToolSpec>()
             if (settings.enableMcpTools) {
                 val enabledSrvs = mcpServers.filter { it.enabled }
@@ -818,6 +1329,7 @@ class MainActivity : AppCompatActivity() {
                     assistantMsg.elapsedMs = progress.elapsedMs
                     chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
                     scrollToBottom(force = false)
+                    maybeUpdateForegroundNotif("$modelId · ${progress.statusText}")
                 },
                 onComplete = { progress ->
                     if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
@@ -852,6 +1364,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchCompareGeneration(targets: List<Pair<ServerNode, String>>) {
+        requestNotificationPermissionIfNeeded()
         val genId = ++currentGenId
         val targetSession = currentSession
         val history = buildHistoryForApi()
@@ -877,6 +1390,7 @@ class MainActivity : AppCompatActivity() {
 
         isGenerating = true
         refreshHeaderAndBanner()
+        GenerationService.start(this, "PK 并发对比 (${targets.size} 路)…")
 
         activeJob = scope.launch {
             val jobs = targets.mapIndexed { idx, (node, modelId) ->
@@ -931,6 +1445,7 @@ class MainActivity : AppCompatActivity() {
         if (genId != currentGenId) return
         isGenerating = false
         activeCalls.clear()
+        GenerationService.stop(this)
         currentSession.updatedAt = System.currentTimeMillis()
         if (msgIndex in currentSession.messages.indices) chatAdapter.notifyItemChanged(msgIndex)
         repo.saveSessions(sessions)
@@ -946,6 +1461,7 @@ class MainActivity : AppCompatActivity() {
         activeJob?.cancel()
         activeJob = null
         isGenerating = false
+        GenerationService.stop(this)
         currentSession.messages.forEach { m ->
             m.isStreaming = false
             m.compareEntries.forEach { it.isStreaming = false }
@@ -964,7 +1480,8 @@ class MainActivity : AppCompatActivity() {
         if (idx < 0) return
         val wasCompare = msg.role == MessageRole.COMPARE || currentSession.compareMode
         while (currentSession.messages.size > idx) {
-            currentSession.messages.removeAt(currentSession.messages.lastIndex)
+            val removed = currentSession.messages.removeAt(currentSession.messages.lastIndex)
+            repo.deleteImageFile(removed.imagePath)
         }
         chatAdapter.notifyDataSetChanged()
         repo.saveSessions(sessions)
@@ -1012,10 +1529,22 @@ class MainActivity : AppCompatActivity() {
         val tasks = nodes.mapIndexed { idx, node ->
             scope.async {
                 if (!node.enabled) return@async idx to node
-                val res = client.fetchModels(node)
-                if (res.error == null && res.models.isNotEmpty()) {
-                    idx to node.copy(models = res.models, lastLatencyMs = res.latencyMs)
-                } else idx to node
+                if (node.isOpenWebUi) {
+                    val res = openWebUiClient.fetchModels(node)
+                    if (res.error == null && res.models.isNotEmpty()) {
+                        idx to node.copy(
+                            models = res.models,
+                            modelToolIds = res.toolIdsByModel,
+                            apiKey = res.refreshedToken ?: node.apiKey,
+                            lastLatencyMs = res.latencyMs
+                        )
+                    } else idx to node
+                } else {
+                    val res = client.fetchModels(node)
+                    if (res.error == null && res.models.isNotEmpty()) {
+                        idx to node.copy(models = res.models, lastLatencyMs = res.latencyMs)
+                    } else idx to node
+                }
             }
         }
         tasks.awaitAll().forEach { (idx, updated) ->

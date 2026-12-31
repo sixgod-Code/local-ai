@@ -354,7 +354,7 @@
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
-                    android:paddingHorizontal="10dp"
+                    android:paddingHorizontal="9dp"
                     android:text="思考: 开"
                     android:textColor="@color/accent_blue"
                     android:textSize="11sp"
@@ -364,13 +364,31 @@
                     android:id="@+id/btnMcpToggle"
                     android:layout_width="wrap_content"
                     android:layout_height="26dp"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:background="@drawable/bg_pill"
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
-                    android:paddingHorizontal="10dp"
+                    android:paddingHorizontal="9dp"
                     android:text="MCP: 关"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnAssistantPreset"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="5dp"
+                    android:background="@drawable/bg_pill"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:maxWidth="106dp"
+                    android:maxLines="1"
+                    android:ellipsize="end"
+                    android:paddingHorizontal="9dp"
+                    android:text="🤖 默认原生"
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp"
                     android:textStyle="bold" />
@@ -379,13 +397,14 @@
                     android:id="@+id/tvModeBanner"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="6dp"
                     android:layout_weight="1"
                     android:ellipsize="end"
+                    android:gravity="end"
                     android:maxLines="1"
                     android:text=""
                     android:textColor="@color/text_muted"
-                    android:textSize="11sp" />
+                    android:textSize="10.5sp" />
             </LinearLayout>
 
             <!-- Input + Photo + Voice + Send -->
@@ -528,6 +547,19 @@
                 android:textStyle="bold"
                 app:backgroundTint="@color/accent_blue"
                 app:cornerRadius="12dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnDrawerCloudSync"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="6dp"
+                android:text="☁️ 同步 Open WebUI 云端会话"
+                android:textColor="@color/accent_blue"
+                android:textSize="11.5sp"
+                android:visibility="gone"
+                app:cornerRadius="10dp"
+                app:strokeColor="@color/border_subtle" />
 
             <!-- Session Search Box (powered by RustCore.matchesSearch) -->
             <EditText
