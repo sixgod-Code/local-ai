@@ -805,19 +805,28 @@ function renderSidebar() {
               }
             });
           } else if (act === 'delete') {
+            const cloudTip = c.remoteChatId ? '（该会话已同步至 Open WebUI 云端，将一并从服务器删除，下次同步不会再出现）' : '该操作不可撤销。';
             showConfirm({
               title: '删除对话',
-              message: `确定删除「${c.title || '新对话'}」吗？该操作不可撤销。`,
+              message: `确定删除「${c.title || '新对话'}」吗？${cloudTip}`,
               okText: '删除',
               danger: true,
             }).then((ok) => {
               if (!ok) return;
+              const delRemoteId = c.remoteChatId;
+              const delRemotePid = c.remoteProviderId;
               state.conversations = state.conversations.filter((x) => x.id !== c.id);
               if (state.activeConvId === c.id) {
                 state.activeConvId = state.conversations[0]?.id || null;
               }
               persistConversations();
               renderAll();
+              if (delRemoteId) {
+                api.deleteOpenWebUiChat(delRemoteId, delRemotePid).then((r) => {
+                  if (r?.ok) toast('已同步从 Open WebUI 云端删除', 'ok');
+                  else if (r?.error) toast(`本地已删，云端删除失败: ${r.error}`, 'err');
+                }).catch((e) => toast(`本地已删，云端删除失败: ${e.message}`, 'err'));
+              }
             });
           }
           return;
@@ -2090,6 +2099,18 @@ async function syncCloudConversations() {
     const res = await api.syncOpenWebUi();
     let added = 0;
     let updated = 0;
+    let pruned = 0;
+    if (!res.error) {
+      const liveIds = new Set((res.conversations || []).map((c) => c.remoteChatId).filter(Boolean));
+      const beforeLen = state.conversations.length;
+      state.conversations = state.conversations.filter(
+        (c) => !c.remoteChatId || liveIds.has(c.remoteChatId)
+      );
+      pruned = beforeLen - state.conversations.length;
+      if (!state.conversations.some((c) => c.id === state.activeConvId)) {
+        state.activeConvId = state.conversations[0]?.id || null;
+      }
+    }
     for (const remote of res.conversations || []) {
       const idx = state.conversations.findIndex((c) => c.remoteChatId && c.remoteChatId === remote.remoteChatId);
       if (idx >= 0) {
@@ -2105,8 +2126,8 @@ async function syncCloudConversations() {
     state.conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     persistConversations();
     renderAll();
-    if (added + updated > 0) {
-      toast(`云端同步完成：新增 ${added} 条，更新 ${updated} 条`, 'ok');
+    if (added + updated + pruned > 0) {
+      toast(`云端同步完成：新增 ${added}、更新 ${updated}、清理 ${pruned}`, 'ok');
     } else if (res.error) {
       toast(`同步失败: ${res.error}`, 'err');
     } else {

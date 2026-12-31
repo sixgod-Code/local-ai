@@ -915,4 +915,47 @@ class OpenWebUiClient {
             emptyList<ChatSession>() to (e.message ?: e.javaClass.simpleName)
         }
     }
+
+    /**
+     * Permanently deletes a cloud-synced chat from Open WebUI (DELETE /api/v1/chats/{id})
+     * so deleted chats never resurrect on the next cloud sync.
+     */
+    suspend fun deleteRemoteChat(
+        node: ServerNode,
+        remoteChatId: String,
+        onTokenRefreshed: (suspend (String) -> Unit)? = null
+    ): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
+        if (remoteChatId.isBlank()) return@withContext true to null
+        val origin = normalizeOrigin(node.baseUrl)
+        var (token, err) = resolveToken(node, forceRefresh = node.apiKey.isBlank())
+        if (token == null) return@withContext false to (err ?: "认证失败")
+
+        try {
+            fun callDelete(tok: String) = client.newCall(
+                Request.Builder()
+                    .url("$origin/api/v1/chats/$remoteChatId")
+                    .header("Authorization", "Bearer $tok")
+                    .delete()
+                    .build()
+            ).execute()
+
+            var resp = callDelete(token)
+            if (resp.code == 401 && node.email.isNotBlank() && node.password.isNotBlank()) {
+                resp.close()
+                val (newTok, reloginErr) = signIn(origin, node.email, node.password)
+                if (newTok == null) return@withContext false to (reloginErr ?: "重登失败")
+                token = newTok
+                if (onTokenRefreshed != null) {
+                    withContext(Dispatchers.Main.immediate) { onTokenRefreshed(newTok) }
+                }
+                resp = callDelete(token)
+            }
+            resp.use { r ->
+                if (r.isSuccessful || r.code == 404) true to null
+                else false to "云端删除失败 HTTP ${r.code}"
+            }
+        } catch (e: Exception) {
+            false to (e.message ?: e.javaClass.simpleName)
+        }
+    }
 }

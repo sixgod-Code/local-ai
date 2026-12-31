@@ -745,11 +745,12 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             var addedCount = 0
             var updatedCount = 0
+            var prunedCount = 0
             var lastErr: String? = null
             for (node in owuiNodes) {
                 val (remoteList, err) = openWebUiClient.pullRecentSessions(
                     node = node,
-                    limit = 12,
+                    limit = 20,
                     onTokenRefreshed = { newToken ->
                         val idx = nodes.indexOfFirst { it.id == node.id }
                         if (idx >= 0) {
@@ -761,6 +762,20 @@ class MainActivity : AppCompatActivity() {
                 if (err != null) {
                     lastErr = err
                     continue
+                }
+                val liveRemoteIds = remoteList.map { it.remoteChatId }.toSet()
+                val stale = sessions.filter {
+                    it.remoteNodeId == node.id && it.remoteChatId.isNotBlank() && it.remoteChatId !in liveRemoteIds
+                }
+                stale.forEach { s ->
+                    repo.cleanupSessionAttachments(s)
+                    if (s.id == currentSession.id) {
+                        currentSession.remoteChatId = ""
+                        currentSession.remoteNodeId = ""
+                    } else {
+                        sessions.removeAll { it.id == s.id }
+                        prunedCount++
+                    }
                 }
                 for (remote in remoteList) {
                     val existingIdx = sessions.indexOfFirst {
@@ -781,9 +796,9 @@ class MainActivity : AppCompatActivity() {
             repo.saveSessions(sessions)
             refreshAllUi()
             val msg = when {
-                addedCount + updatedCount > 0 -> "云端同步完成：新增 $addedCount 条，更新 $updatedCount 条"
+                addedCount + updatedCount + prunedCount > 0 -> "云端同步完成：新增 $addedCount、更新 $updatedCount、清理 $prunedCount"
                 lastErr != null -> "云端同步失败: $lastErr"
-                else -> "云端暂无历史会话"
+                else -> "云端会话已是最新"
             }
             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
         }
@@ -934,19 +949,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteSession(session: ChatSession) {
-        if (session.messages.isEmpty()) {
+        val isCloud = session.remoteChatId.isNotBlank()
+        if (session.messages.isEmpty() && !isCloud) {
             deleteSessionNow(session)
             return
         }
+        val extra = if (isCloud) "\n\n（此会话已同步至 Open WebUI 云端，将一并从云端彻底删除，下次同步不会再出现）" else ""
         MaterialAlertDialogBuilder(this)
             .setTitle("删除对话")
-            .setMessage("确认删除「${session.title}」及其全部 ${session.messages.size} 条记录？")
+            .setMessage("确认删除「${session.title}」及其全部 ${session.messages.size} 条记录？$extra")
             .setPositiveButton("删除") { _, _ -> deleteSessionNow(session) }
             .setNegativeButton("取消", null)
             .show()
     }
 
     private fun deleteSessionNow(session: ChatSession) {
+        val remoteId = session.remoteChatId
+        val remoteNode = if (remoteId.isNotBlank()) {
+            nodes.firstOrNull { it.id == session.remoteNodeId && it.isOpenWebUi }
+                ?: nodes.firstOrNull { it.enabled && it.isOpenWebUi }
+        } else null
+
         repo.cleanupSessionAttachments(session)
         if (sessions.size <= 1) {
             if (isGenerating) cancelActiveGeneration()
@@ -958,13 +981,34 @@ class MainActivity : AppCompatActivity() {
             repo.saveSessions(sessions)
             chatAdapter.notifyDataSetChanged()
             refreshAllUi()
-            return
+        } else {
+            val wasActive = session.id == currentSession.id
+            sessions.removeAll { it.id == session.id }
+            if (wasActive) switchSession(sessions.first())
+            repo.saveSessions(sessions)
+            sessionAdapter.update(filteredSessions(), currentSession.id)
         }
-        val wasActive = session.id == currentSession.id
-        sessions.removeAll { it.id == session.id }
-        if (wasActive) switchSession(sessions.first())
-        repo.saveSessions(sessions)
-        sessionAdapter.update(filteredSessions(), currentSession.id)
+
+        if (remoteNode != null && remoteId.isNotBlank()) {
+            scope.launch {
+                val (ok, err) = openWebUiClient.deleteRemoteChat(
+                    node = remoteNode,
+                    remoteChatId = remoteId,
+                    onTokenRefreshed = { newToken ->
+                        val idx = nodes.indexOfFirst { it.id == remoteNode.id }
+                        if (idx >= 0) {
+                            nodes[idx] = nodes[idx].copy(apiKey = newToken)
+                            repo.saveNodes(nodes)
+                        }
+                    }
+                )
+                if (ok) {
+                    Toast.makeText(this@MainActivity, "已同步从 Open WebUI 云端删除", Toast.LENGTH_SHORT).show()
+                } else if (err != null) {
+                    Toast.makeText(this@MainActivity, "本地已删，云端删除失败: $err", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun ensureValidModelSelection() {

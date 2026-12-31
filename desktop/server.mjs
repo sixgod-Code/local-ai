@@ -1133,6 +1133,42 @@ export async function startServer(options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
+      if (req.method === 'POST' && pathname === '/api/openwebui/delete') {
+        const body = await readRequestBody(req);
+        const remoteChatId = String(body.remoteChatId || '').trim();
+        if (!remoteChatId) return sendJson(res, 200, { ok: true });
+        const config = await readJsonOrDefault(CONFIG_PATH, DEFAULT_CONFIG);
+        const p =
+          (config.providers || []).find((x) => x.id === body.remoteProviderId && x.protocol === 'openwebui') ||
+          (config.providers || []).find((x) => x.enabled !== false && x.protocol === 'openwebui');
+        if (!p) return sendJson(res, 200, { ok: false, error: '未找到 Open WebUI 节点' });
+        try {
+          let { origin, token, refreshed } = await resolveOpenWebUiToken(p, !p.apiKey);
+          let delResp = await fetch(`${origin}/api/v1/chats/${remoteChatId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (delResp.status === 401 && p.email && p.password) {
+            token = await openWebUiSignIn(origin, p.email, p.password);
+            refreshed = true;
+            delResp = await fetch(`${origin}/api/v1/chats/${remoteChatId}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` },
+            });
+          }
+          if (refreshed) {
+            p.apiKey = token;
+            await atomicWriteJson(CONFIG_PATH, config);
+          }
+          return sendJson(res, 200, {
+            ok: delResp.ok || delResp.status === 404,
+            error: delResp.ok || delResp.status === 404 ? null : `HTTP ${delResp.status}`,
+          });
+        } catch (e) {
+          return sendJson(res, 200, { ok: false, error: e.message });
+        }
+      }
+
       if (req.method === 'POST' && pathname === '/api/openwebui/sync') {
         const config = await readJsonOrDefault(CONFIG_PATH, DEFAULT_CONFIG);
         const owuiProviders = (config.providers || []).filter((p) => p.enabled !== false && p.protocol === 'openwebui');

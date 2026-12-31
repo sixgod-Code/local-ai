@@ -30,6 +30,11 @@ export const api = {
   fetchModels: (provider) =>
     jsonFetch('/api/providers/models', { method: 'POST', body: JSON.stringify(provider) }),
   syncOpenWebUi: () => jsonFetch('/api/openwebui/sync', { method: 'POST', body: '{}' }),
+  deleteOpenWebUiChat: (remoteChatId, remoteProviderId) =>
+    jsonFetch('/api/openwebui/delete', {
+      method: 'POST',
+      body: JSON.stringify({ remoteChatId, remoteProviderId }),
+    }),
 
   /**
    * Streams normalized SSE events from /api/chat/stream.
