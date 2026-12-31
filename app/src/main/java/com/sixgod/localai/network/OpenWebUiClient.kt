@@ -8,6 +8,8 @@ import com.sixgod.localai.data.MessageRole
 import com.sixgod.localai.data.ServerNode
 import com.sixgod.localai.data.ToolCallTrace
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,10 +36,16 @@ data class RemoteChatSummary(
     val updatedAtSec: Long
 )
 
+data class ParsedOpenWebUiContent(
+    val content: String,
+    val thinking: String,
+    val traces: List<ToolCallTrace>
+)
+
 /**
  * Native Open WebUI backend client (v0.14+ compatible).
- * Supports JWT auto-signin, /api/models + server-side MCP toolIds discovery,
- * /api/chat/completions streaming with server-side MCP execution, and cross-device chat sync.
+ * Handles BOTH Open WebUI v0.14+ async background task execution (`run_ids` + live chat polling,
+ * required for server-side MCP tools like 127.0.0.1 root-mcp) AND classic HTTP SSE streams.
  */
 class OpenWebUiClient {
 
@@ -73,23 +81,39 @@ class OpenWebUiClient {
             RegexOption.IGNORE_CASE
         )
 
+        private val detailsReasoningRegex = Regex(
+            """<details\s+type="reasoning"([^>]*)>([\s\S]*?)</details>""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val summaryTagRegex = Regex("""<summary>[\s\S]*?</summary>""", RegexOption.IGNORE_CASE)
+
+        private fun htmlUnescape(raw: String): String = raw
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+
         private fun extractAttr(attrs: String, name: String): String {
             val m = Regex("""$name="([^"]*)"""").find(attrs)
-            return m?.groupValues?.getOrNull(1)
-                ?.replace("&quot;", "\"")
-                ?.replace("&amp;", "&")
-                ?.replace("&lt;", "<")
-                ?.replace("&gt;", ">")
-                .orEmpty()
+            return htmlUnescape(m?.groupValues?.getOrNull(1).orEmpty())
+        }
+
+        internal fun parseServerToolBlocks(raw: String, serverName: String): Pair<String, List<ToolCallTrace>> {
+            val parsed = parseRichOpenWebUiContent(raw, serverName)
+            return parsed.content to parsed.traces
         }
 
         /**
-         * Strips Open WebUI's inline <details type="tool_calls" ...> HTML tags from assistant text
-         * and converts them into structured ToolCallTrace cards.
+         * Parses Open WebUI's rich HTML blocks (`<details type="tool_calls">`, `<details type="reasoning">`,
+         * and `<think>...</think>`) into clean markdown content, collapsible thinking text, and MCP tool traces.
          */
-        internal fun parseServerToolBlocks(raw: String, serverName: String): Pair<String, List<ToolCallTrace>> {
+        internal fun parseRichOpenWebUiContent(raw: String, serverName: String): ParsedOpenWebUiContent {
             val traces = mutableListOf<ToolCallTrace>()
-            val cleaned = detailsToolRegex.replace(raw) { m ->
+            val thinkParts = mutableListOf<String>()
+
+            var working = detailsToolRegex.replace(raw) { m ->
                 val attrs = m.groupValues[1]
                 val name = extractAttr(attrs, "name").ifBlank { "server_tool" }
                 val args = extractAttr(attrs, "arguments").ifBlank { "{}" }
@@ -106,8 +130,29 @@ class OpenWebUiClient {
                     )
                 )
                 ""
-            }.trimStart('\n', ' ')
-            return cleaned to traces
+            }
+
+            working = detailsReasoningRegex.replace(working) { m ->
+                val inner = summaryTagRegex.replace(m.groupValues[2], "")
+                    .lines()
+                    .joinToString("\n") { it.removePrefix("> ").removePrefix(">") }
+                    .trim()
+                if (inner.isNotBlank()) thinkParts.add(htmlUnescape(inner))
+                ""
+            }
+
+            val parser = ThinkTagStreamParser()
+            parser.appendContent(working)
+            parser.flush()
+            if (parser.currentThinking().isNotBlank()) {
+                thinkParts.add(parser.currentThinking().trim())
+            }
+
+            return ParsedOpenWebUiContent(
+                content = parser.currentContent().trimStart('\n', ' '),
+                thinking = thinkParts.joinToString("\n\n").trim(),
+                traces = traces
+            )
         }
     }
 
@@ -224,55 +269,26 @@ class OpenWebUiClient {
         }
     }
 
-    private fun ensureRemoteChat(
+    /**
+     * Prepares the remote Open WebUI chat with full history + an empty assistant placeholder (`done=false`)
+     * so Open WebUI v0.14.3's async MCP task pipeline writes live progress and final output right into it.
+     */
+    private fun prepareRemoteChatWithPlaceholder(
         origin: String,
         token: String,
         existingChatId: String,
         title: String,
-        modelId: String
-    ): String {
-        if (existingChatId.isNotBlank()) return existingChatId
-        val payload = JSONObject().apply {
-            put("chat", JSONObject().apply {
-                put("title", title.ifBlank { "Local AI 对话" })
-                put("models", JSONArray().apply { put(modelId) })
-                put("history", JSONObject().apply {
-                    put("messages", JSONObject())
-                    put("currentId", JSONObject.NULL)
-                })
-                put("messages", JSONArray())
-            })
-        }
-        val req = Request.Builder()
-            .url("$origin/api/v1/chats/new")
-            .header("Authorization", "Bearer $token")
-            .post(payload.toString().toRequestBody(jsonType))
-            .build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) "" else JSONObject(resp.body?.string().orEmpty()).optNonNullString("id")
-            }
-        }.getOrDefault("")
-    }
-
-    private fun syncSessionSnapshotToServer(
-        origin: String,
-        token: String,
-        chatId: String,
-        title: String,
         modelId: String,
         history: List<ApiMessage>,
-        assistantMsgId: String,
-        assistantContent: String
-    ) {
-        if (chatId.isBlank()) return
+        assistantMsgId: String
+    ): String {
         val historyMsgsObj = JSONObject()
         val msgListArr = JSONArray()
         var parentId: String? = null
         val nowSec = System.currentTimeMillis() / 1000L
 
         history.forEachIndexed { idx, m ->
-            val mid = "u_${idx}_${UUID.randomUUID().toString().take(8)}"
+            val mid = "m_${idx}_${UUID.randomUUID().toString().take(8)}"
             val obj = JSONObject().apply {
                 put("id", mid)
                 put("parentId", parentId ?: JSONObject.NULL)
@@ -280,7 +296,10 @@ class OpenWebUiClient {
                 put("role", m.role)
                 put("content", m.content)
                 put("timestamp", nowSec)
-                if (m.role == "assistant") put("model", modelId)
+                if (m.role == "assistant") {
+                    put("model", modelId)
+                    put("done", true)
+                }
             }
             if (parentId != null) {
                 historyMsgsObj.optJSONObject(parentId)?.optJSONArray("childrenIds")?.put(mid)
@@ -295,10 +314,10 @@ class OpenWebUiClient {
             put("parentId", parentId ?: JSONObject.NULL)
             put("childrenIds", JSONArray())
             put("role", "assistant")
-            put("content", assistantContent)
+            put("content", "")
             put("model", modelId)
             put("modelName", modelId)
-            put("done", true)
+            put("done", false)
             put("timestamp", nowSec)
         }
         if (parentId != null) {
@@ -318,17 +337,29 @@ class OpenWebUiClient {
                 put("messages", msgListArr)
             })
         }
+
+        val url = if (existingChatId.isNotBlank()) {
+            "$origin/api/v1/chats/$existingChatId"
+        } else {
+            "$origin/api/v1/chats/new"
+        }
         val req = Request.Builder()
-            .url("$origin/api/v1/chats/$chatId")
+            .url(url)
             .header("Authorization", "Bearer $token")
             .post(payload.toString().toRequestBody(jsonType))
             .build()
-        runCatching { client.newCall(req).execute().close() }
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) existingChatId
+                else JSONObject(resp.body?.string().orEmpty()).optNonNullString("id").ifBlank { existingChatId }
+            }
+        }.getOrDefault(existingChatId)
     }
 
     /**
-     * Streams chat via Open WebUI /api/chat/completions so server-side MCP tools (like 127.0.0.1 root-mcp)
-     * execute natively on the server and conversations sync seamlessly with the PC web UI.
+     * Streams chat via Open WebUI /api/chat/completions.
+     * Automatically detects Open WebUI v0.14+ async `run_ids` background task mode and polls
+     * `GET /api/v1/chats/{chat_id}` for real-time content, thinking, and server-side MCP tool execution!
      */
     suspend fun streamChat(
         node: ServerNode,
@@ -389,13 +420,21 @@ class OpenWebUiClient {
             }
         }
 
+        val assistantMsgId = UUID.randomUUID().toString()
         val existingRemoteId = if (session.remoteNodeId == node.id) session.remoteChatId else ""
-        val remoteChatId = ensureRemoteChat(origin, token, existingRemoteId, session.title, modelId)
+        val remoteChatId = prepareRemoteChatWithPlaceholder(
+            origin = origin,
+            token = token,
+            existingChatId = existingRemoteId,
+            title = session.title,
+            modelId = modelId,
+            history = history,
+            assistantMsgId = assistantMsgId
+        )
         if (remoteChatId.isNotBlank() && remoteChatId != session.remoteChatId) {
             withContext(Dispatchers.Main.immediate) { onRemoteChatLinked(remoteChatId) }
         }
 
-        val assistantMsgId = UUID.randomUUID().toString()
         val sessionId = "localai-${UUID.randomUUID().toString().take(12)}"
         val serverToolIds = node.modelToolIds[modelId].orEmpty()
 
@@ -422,90 +461,18 @@ class OpenWebUiClient {
             })
         }
 
-        val parser = ThinkTagStreamParser()
-        var firstTokenAt = 0L
-        var chunkCount = 0
-        var serverTokPerSec = 0.0
-        var serverTokenCount = 0
-        var lastEmitAt = 0L
-        var finalProgress = StreamProgress("", "", "", 0.0, 0, 1L)
-        var liveStatusOverride: String? = null
+        val serverLabel = "${node.name} · 服务端MCP"
         val emittedTraces = linkedMapOf<String, ToolCallTrace>()
+        var finalProgress = StreamProgress("", "", "", 0.0, 0, 1L)
 
-        suspend fun emitProgress(force: Boolean = false, status: String? = null) {
-            val now = SystemClock.elapsedRealtime()
-            if (!force && now - lastEmitAt < 65L) return
-            lastEmitAt = now
-            val elapsed = (now - overallStart).coerceAtLeast(1L)
-            val genElapsedSec = if (firstTokenAt > 0L) ((now - firstTokenAt).coerceAtLeast(100L)) / 1000.0 else 0.0
-            val liveTps = when {
-                serverTokPerSec > 0.0 -> serverTokPerSec
-                genElapsedSec > 0.0 && chunkCount > 1 -> chunkCount / genElapsedSec
-                else -> 0.0
-            }
-            val displayTokens = if (serverTokenCount > 0) serverTokenCount else chunkCount
-            val (cleanContent, parsedTraces) = parseServerToolBlocks(parser.currentContent(), "${node.name} · 服务端MCP")
-            if (parsedTraces.isNotEmpty() && onToolTraceUpdate != null) {
-                for (tr in parsedTraces) {
-                    val prev = emittedTraces[tr.id]
-                    if (prev == null || prev.status != tr.status || prev.resultText != tr.resultText) {
-                        emittedTraces[tr.id] = tr
-                        withContext(Dispatchers.Main.immediate) { onToolTraceUpdate(tr) }
-                    }
+        suspend fun syncTraces(traces: List<ToolCallTrace>) {
+            if (traces.isEmpty() || onToolTraceUpdate == null) return
+            for (tr in traces) {
+                val prev = emittedTraces[tr.id]
+                if (prev == null || prev.status != tr.status || prev.resultText != tr.resultText) {
+                    emittedTraces[tr.id] = tr
+                    withContext(Dispatchers.Main.immediate) { onToolTraceUpdate(tr) }
                 }
-            }
-            val computedStatus = status ?: liveStatusOverride ?: when {
-                cleanContent.isEmpty() && parser.currentThinking().isNotEmpty() -> "思考中…"
-                liveTps > 0.0 -> String.format("%.1f tok/s", liveTps)
-                else -> "Open WebUI 推理中…"
-            }
-            val snapshot = StreamProgress(
-                content = cleanContent,
-                thinking = parser.currentThinking(),
-                statusText = computedStatus,
-                tokensPerSec = liveTps,
-                tokenCount = displayTokens,
-                elapsedMs = elapsed
-            )
-            finalProgress = snapshot
-            withContext(Dispatchers.Main.immediate) { onProgress(snapshot) }
-        }
-
-        fun ingestJson(chunk: JSONObject) {
-            // Open WebUI status event
-            chunk.optJSONObject("status")?.let { st ->
-                val desc = st.optNonNullString("description")
-                if (desc.isNotBlank()) liveStatusOverride = desc
-            }
-            chunk.optJSONObject("timings")?.let { timings ->
-                val pps = timings.optDouble("predicted_per_second", 0.0)
-                if (pps > 0.0) serverTokPerSec = pps
-                val pn = timings.optInt("predicted_n", 0)
-                if (pn > 0) serverTokenCount = pn
-            }
-            chunk.optJSONObject("usage")?.let { usage ->
-                val ct = usage.optInt("completion_tokens", 0)
-                if (ct > 0) serverTokenCount = ct
-            }
-            val choices = chunk.optJSONArray("choices") ?: return
-            if (choices.length() == 0) return
-            val choice = choices.optJSONObject(0) ?: return
-            val delta = choice.optJSONObject("delta") ?: choice.optJSONObject("message") ?: return
-
-            val reasoning = delta.optNonNullString("reasoning_content")
-                .ifEmpty { delta.optNonNullString("reasoning") }
-            if (reasoning.isNotEmpty()) {
-                if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
-                chunkCount++
-                liveStatusOverride = null
-                parser.appendReasoning(reasoning)
-            }
-            val text = delta.optNonNullString("content")
-            if (text.isNotEmpty()) {
-                if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
-                chunkCount++
-                liveStatusOverride = null
-                parser.appendContent(text)
             }
         }
 
@@ -515,12 +482,14 @@ class OpenWebUiClient {
             } else {
                 "连接 Open WebUI…"
             }
-            emitProgress(force = true, status = initMsg)
+            withContext(Dispatchers.Main.immediate) {
+                onProgress(StreamProgress("", "", initMsg, 0.0, 0, 1L))
+            }
 
             fun buildReq(tok: String): Request = Request.Builder()
                 .url("$origin/api/chat/completions")
                 .header("Authorization", "Bearer $tok")
-                .header("Accept", "text/event-stream")
+                .header("Accept", "text/event-stream, application/json")
                 .header("Accept-Encoding", "identity")
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
@@ -542,6 +511,14 @@ class OpenWebUiClient {
                 resp = call.execute()
             }
 
+            var isAsyncRunMode = false
+            val sseParser = ThinkTagStreamParser()
+            var firstTokenAt = 0L
+            var chunkCount = 0
+            var serverTokPerSec = 0.0
+            var serverTokenCount = 0
+            var lastEmitAt = 0L
+
             resp.use { r ->
                 if (!r.isSuccessful) {
                     val errBody = r.body?.string().orEmpty().take(300)
@@ -556,50 +533,203 @@ class OpenWebUiClient {
                 }
                 val contentType = r.header("Content-Type").orEmpty()
                 if (contentType.contains("application/json", ignoreCase = true)) {
-                    val raw = body.string()
-                    if (raw.isNotBlank()) ingestJson(JSONObject(raw))
-                    parser.flush()
+                    val raw = body.string().trim()
+                    if (raw.startsWith("{")) {
+                        val obj = JSONObject(raw)
+                        if (obj.has("run_ids") || (obj.optBoolean("status", false) && obj.has("chat_id"))) {
+                            isAsyncRunMode = true
+                        } else {
+                            // Classic synchronous JSON completion
+                            val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+                            val msg = choice?.optJSONObject("message") ?: choice?.optJSONObject("delta")
+                            msg?.let {
+                                sseParser.appendReasoning(it.optNonNullString("reasoning_content"))
+                                sseParser.appendContent(it.optNonNullString("content"))
+                            }
+                            sseParser.flush()
+                        }
+                    }
                 } else {
                     val source = body.source()
                     while (!source.exhausted()) {
                         val line = source.readUtf8Line() ?: break
                         val trimmed = line.trim()
                         if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
-                        if (trimmed.startsWith("data:")) {
-                            val data = trimmed.removePrefix("data:").trim()
-                            if (data == "[DONE]") break
-                            if (data.startsWith("{")) {
-                                runCatching { ingestJson(JSONObject(data)) }
-                                emitProgress(force = false)
+                        val data = if (trimmed.startsWith("data:")) trimmed.removePrefix("data:").trim() else trimmed
+                        if (data == "[DONE]") break
+                        if (data.startsWith("{")) {
+                            runCatching {
+                                val chunk = JSONObject(data)
+                                if (chunk.has("run_ids")) {
+                                    isAsyncRunMode = true
+                                } else {
+                                    chunk.optJSONObject("timings")?.let { t ->
+                                        val pps = t.optDouble("predicted_per_second", 0.0)
+                                        if (pps > 0.0) serverTokPerSec = pps
+                                        val pn = t.optInt("predicted_n", 0)
+                                        if (pn > 0) serverTokenCount = pn
+                                    }
+                                    val choice = chunk.optJSONArray("choices")?.optJSONObject(0)
+                                    val delta = choice?.optJSONObject("delta") ?: choice?.optJSONObject("message")
+                                    if (delta != null) {
+                                        val rText = delta.optNonNullString("reasoning_content")
+                                            .ifEmpty { delta.optNonNullString("reasoning") }
+                                        if (rText.isNotEmpty()) {
+                                            if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
+                                            chunkCount++
+                                            sseParser.appendReasoning(rText)
+                                        }
+                                        val cText = delta.optNonNullString("content")
+                                        if (cText.isNotEmpty()) {
+                                            if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
+                                            chunkCount++
+                                            sseParser.appendContent(cText)
+                                        }
+                                    }
+                                }
                             }
-                        } else if (trimmed.startsWith("{")) {
-                            runCatching { ingestJson(JSONObject(trimmed)) }
-                            emitProgress(force = false)
+                            val now = SystemClock.elapsedRealtime()
+                            if (!isAsyncRunMode && now - lastEmitAt >= 65L) {
+                                lastEmitAt = now
+                                val parsed = parseRichOpenWebUiContent(sseParser.currentContent(), serverLabel)
+                                syncTraces(parsed.traces)
+                                val elapsed = (now - overallStart).coerceAtLeast(1L)
+                                val snap = StreamProgress(
+                                    content = parsed.content,
+                                    thinking = listOf(sseParser.currentThinking(), parsed.thinking)
+                                        .filter { it.isNotBlank() }.joinToString("\n\n"),
+                                    statusText = if (serverTokPerSec > 0.0) String.format("%.1f tok/s", serverTokPerSec) else "生成中…",
+                                    tokensPerSec = serverTokPerSec,
+                                    tokenCount = if (serverTokenCount > 0) serverTokenCount else chunkCount,
+                                    elapsedMs = elapsed
+                                )
+                                finalProgress = snap
+                                withContext(Dispatchers.Main.immediate) { onProgress(snap) }
+                            }
                         }
                     }
-                    parser.flush()
+                    sseParser.flush()
                 }
             }
 
-            val (cleanContent, finalTraces) = parseServerToolBlocks(parser.currentContent(), "${node.name} · 服务端MCP")
-            if (finalTraces.isNotEmpty() && onToolTraceUpdate != null) {
-                for (tr in finalTraces) {
-                    withContext(Dispatchers.Main.immediate) { onToolTraceUpdate(tr) }
+            if (isAsyncRunMode && remoteChatId.isNotBlank()) {
+                // Poll Open WebUI chat record until server-side MCP + LLM pipeline sets done=true
+                val pollMaxAttempts = 220 // up to ~3.5 minutes for multi-turn MCP tasks
+                var lastRawContent = ""
+                var lastStatusDesc = if (serverToolIds.isNotEmpty()) "服务端 Root MCP 执行中…" else "云端推理中…"
+                var completed = false
+
+                for (attempt in 1..pollMaxAttempts) {
+                    if (!isActive) return@withContext
+                    delay(if (attempt <= 4) 700L else 950L)
+                    if (!isActive) return@withContext
+
+                    val pollReq = Request.Builder()
+                        .url("$origin/api/v1/chats/$remoteChatId")
+                        .header("Authorization", "Bearer $token")
+                        .get()
+                        .build()
+                    val pollCall = client.newCall(pollReq)
+                    onCallCreated(pollCall)
+
+                    var msgObj: JSONObject? = null
+                    runCatching {
+                        pollCall.execute().use { pr ->
+                            if (pr.isSuccessful) {
+                                val root = JSONObject(pr.body?.string().orEmpty())
+                                val chatObj = root.optJSONObject("chat")
+                                val histMsgs = chatObj?.optJSONObject("history")?.optJSONObject("messages")
+                                msgObj = histMsgs?.optJSONObject(assistantMsgId)
+                                if (msgObj == null) {
+                                    // Fallback to latest assistant message in messages array
+                                    val arr = chatObj?.optJSONArray("messages")
+                                    if (arr != null) {
+                                        for (k in arr.length() - 1 downTo 0) {
+                                            val candidate = arr.optJSONObject(k)
+                                            if (candidate?.optNonNullString("id") == assistantMsgId ||
+                                                candidate?.optNonNullString("role") == "assistant"
+                                            ) {
+                                                msgObj = candidate
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val m = msgObj ?: continue
+                    val rawContent = m.optNonNullString("content")
+                    val doneFlag = m.optBoolean("done", false)
+                    val errObj = m.optJSONObject("error")
+                    val errMsg = errObj?.optNonNullString("content").orEmpty()
+                        .ifBlank { m.optNonNullString("error") }
+
+                    val statusHistory = m.optJSONArray("statusHistory")
+                    if (statusHistory != null && statusHistory.length() > 0) {
+                        val lastSt = statusHistory.optJSONObject(statusHistory.length() - 1)
+                        val desc = lastSt?.optNonNullString("description").orEmpty()
+                        if (desc.isNotBlank()) lastStatusDesc = desc
+                    }
+
+                    if (rawContent.isNotEmpty() && firstTokenAt == 0L) {
+                        firstTokenAt = SystemClock.elapsedRealtime()
+                    }
+
+                    val parsed = parseRichOpenWebUiContent(rawContent, serverLabel)
+                    syncTraces(parsed.traces)
+
+                    val elapsed = (SystemClock.elapsedRealtime() - overallStart).coerceAtLeast(1L)
+                    val estTokens = (parsed.content.length / 2).coerceAtLeast(if (rawContent.isNotEmpty()) 1 else 0)
+                    val genSec = if (firstTokenAt > 0L) ((SystemClock.elapsedRealtime() - firstTokenAt).coerceAtLeast(500L)) / 1000.0 else 0.0
+                    val estTps = if (genSec > 0.0 && estTokens > 2) estTokens / genSec else 0.0
+                    val liveStatus = when {
+                        doneFlag && estTps > 0.0 -> String.format("%.1f tok/s", estTps)
+                        doneFlag -> "完成"
+                        parsed.traces.any { it.status == "running" } -> "⚙️ 执行服务端 MCP 工具…"
+                        rawContent.isEmpty() -> lastStatusDesc
+                        parsed.content.isEmpty() && parsed.thinking.isNotEmpty() -> "💭 深度思考中…"
+                        else -> "流式接收中…"
+                    }
+
+                    val snap = StreamProgress(
+                        content = parsed.content,
+                        thinking = parsed.thinking,
+                        statusText = liveStatus,
+                        tokensPerSec = estTps,
+                        tokenCount = estTokens,
+                        elapsedMs = elapsed
+                    )
+                    finalProgress = snap
+                    if (rawContent != lastRawContent || attempt % 2 == 0 || doneFlag) {
+                        lastRawContent = rawContent
+                        withContext(Dispatchers.Main.immediate) { onProgress(snap) }
+                    }
+
+                    if (errMsg.isNotBlank()) {
+                        withContext(Dispatchers.Main.immediate) { onError("Open WebUI: $errMsg") }
+                        return@withContext
+                    }
+                    if (doneFlag) {
+                        completed = true
+                        break
+                    }
                 }
+
+                if (!completed && finalProgress.content.isBlank() && finalProgress.thinking.isBlank()) {
+                    withContext(Dispatchers.Main.immediate) {
+                        onError("Open WebUI 后台任务超时未返回内容")
+                    }
+                    return@withContext
+                }
+                withContext(Dispatchers.Main.immediate) { onComplete(finalProgress) }
+                return@withContext
             }
 
-            // Persist chat snapshot back to Open WebUI so PC browser sees this mobile conversation too
-            syncSessionSnapshotToServer(
-                origin = origin,
-                token = token,
-                chatId = remoteChatId,
-                title = session.title,
-                modelId = modelId,
-                history = history,
-                assistantMsgId = assistantMsgId,
-                assistantContent = parser.currentContent()
-            )
-
+            // Classic non-async SSE finish
+            val parsed = parseRichOpenWebUiContent(sseParser.currentContent(), serverLabel)
+            syncTraces(parsed.traces)
             val elapsed = (SystemClock.elapsedRealtime() - overallStart).coerceAtLeast(1L)
             val genElapsedSec = if (firstTokenAt > 0L) ((SystemClock.elapsedRealtime() - firstTokenAt).coerceAtLeast(100L)) / 1000.0 else 0.0
             val finalTps = when {
@@ -607,13 +737,12 @@ class OpenWebUiClient {
                 genElapsedSec > 0.0 && chunkCount > 0 -> chunkCount / genElapsedSec
                 else -> 0.0
             }
-            val finalTokens = if (serverTokenCount > 0) serverTokenCount else chunkCount
             finalProgress = StreamProgress(
-                content = cleanContent,
-                thinking = parser.currentThinking(),
+                content = parsed.content,
+                thinking = listOf(sseParser.currentThinking(), parsed.thinking).filter { it.isNotBlank() }.joinToString("\n\n"),
                 statusText = if (finalTps > 0.0) String.format("%.1f tok/s", finalTps) else "完成",
                 tokensPerSec = finalTps,
-                tokenCount = finalTokens,
+                tokenCount = if (serverTokenCount > 0) serverTokenCount else chunkCount,
                 elapsedMs = elapsed
             )
             withContext(Dispatchers.Main.immediate) { onComplete(finalProgress) }
@@ -695,14 +824,15 @@ class OpenWebUiClient {
                                 if (roleStr == "user") {
                                     msgs.add(ChatMessage(role = MessageRole.USER, content = rawContent))
                                 } else if (roleStr == "assistant") {
-                                    val (clean, traces) = parseServerToolBlocks(rawContent, "${node.name} · 服务端MCP")
+                                    val parsed = parseRichOpenWebUiContent(rawContent, "${node.name} · 服务端MCP")
                                     msgs.add(
                                         ChatMessage(
                                             role = MessageRole.ASSISTANT,
-                                            content = clean,
+                                            content = parsed.content,
+                                            thinking = parsed.thinking,
                                             modelId = m.optNonNullString("model").ifBlank { modelId },
                                             nodeName = node.name,
-                                            toolTraces = traces.toMutableList()
+                                            toolTraces = parsed.traces.toMutableList()
                                         )
                                     )
                                 }
