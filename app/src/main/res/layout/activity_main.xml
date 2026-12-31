@@ -157,12 +157,12 @@
                     android:paddingVertical="14dp">
 
                     <com.google.android.material.card.MaterialCardView
-                        android:layout_width="82dp"
-                        android:layout_height="82dp"
-                        app:cardBackgroundColor="@color/bg_canvas"
+                        android:layout_width="80dp"
+                        android:layout_height="80dp"
+                        app:cardBackgroundColor="@color/launcher_bg"
                         app:cardCornerRadius="22dp"
                         app:cardElevation="0dp"
-                        app:strokeColor="#3338BDF8"
+                        app:strokeColor="@color/border_subtle"
                         app:strokeWidth="1dp">
 
                         <ImageView
@@ -215,8 +215,8 @@
                         android:focusable="true"
                         android:gravity="center"
                         android:padding="12dp"
-                        android:text="🎙️ 立即进入零第三方私密语音通话"
-                        android:textColor="@color/accent_emerald"
+                        android:text="🎙️ 开始私密实时语音通话"
+                        android:textColor="@color/text_primary"
                         android:textSize="14sp"
                         android:textStyle="bold" />
 
@@ -270,13 +270,13 @@
                             android:id="@+id/btnWelcomeGuide"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:background="@drawable/bg_pill_active"
+                            android:background="@drawable/bg_card"
                             android:clickable="true"
                             android:focusable="true"
                             android:gravity="center"
                             android:padding="11dp"
-                            android:text="📖 新手使用指南 · 3 分钟上手 Ollama / 视觉 / 语音 / MCP"
-                            android:textColor="@color/accent_blue"
+                            android:text="📖 新手使用指南 · 3 分钟上手全栈配置"
+                            android:textColor="@color/text_secondary"
                             android:textSize="12.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
@@ -543,9 +543,9 @@
                 android:layout_height="42dp"
                 android:layout_marginTop="12dp"
                 android:text="+ 新建对话"
-                android:textColor="#07111F"
+                android:textColor="#FFFFFF"
                 android:textStyle="bold"
-                app:backgroundTint="@color/accent_blue"
+                app:backgroundTint="@color/accent_brand"
                 app:cornerRadius="12dp" />
 
             <com.google.android.material.button.MaterialButton

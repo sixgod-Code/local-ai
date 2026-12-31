@@ -1,0 +1,58 @@
+{
+  "name": "local-ai-desktop",
+  "version": "3.0.0",
+  "description": "Local AI Desktop — Antigravity 极简风格私有大模型桌面工作台（支持 Open WebUI 服务端 MCP 与手机端云同步）",
+  "type": "module",
+  "main": "electron/main.mjs",
+  "author": "Local AI",
+  "scripts": {
+    "start": "node server.mjs",
+    "electron": "electron .",
+    "build:exe": "electron-builder --win --x64"
+  },
+  "dependencies": {
+    "@highlightjs/cdn-assets": "^11.13.0",
+    "dompurify": "^3.2.6",
+    "katex": "^0.16.22",
+    "marked": "^15.0.12"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.sixgod.localai.desktop",
+    "productName": "Local AI",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "server.mjs",
+      "public/**/*",
+      "build/icon.ico",
+      "build/icon.png",
+      "package.json",
+      "!data/**/*",
+      "!.chrome-profile/**/*",
+      "!scripts/**/*"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "dir",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "Local AI.exe"
+    }
+  }
+}

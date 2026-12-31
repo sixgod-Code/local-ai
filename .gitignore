@@ -13,5 +13,9 @@ app/src/main/jniLibs/
 *.jks
 !debug.keystore
 apks/
+desktop/node_modules/
+desktop/dist/
+desktop/data/
+desktop/.chrome-profile/
 .DS_Store
 Thumbs.db

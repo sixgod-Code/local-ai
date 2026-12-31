@@ -1,24 +1,30 @@
 <p align="center">
-  <img src="docs/local_ai_icon.png" width="128" height="128" alt="Local AI Mascot Icon" />
+  <img src="docs/local_ai_icon.png" width="112" height="112" alt="Local AI Icon" />
 </p>
 
 <h1 align="center">Local AI</h1>
 
 <p align="center">
-  <b>Rust 原生核心 + 原生安卓界面打造的零第三方私密大模型全能终端</b><br/>
-  流式文字 · 拍照/文档/PDF解析 · 零第三方实时语音 · Open WebUI 服务端MCP与云同步 · 系统分享直达 · 多模型 PK
+  <b>Antigravity 极简风格 · 手机 + 电脑双端同源同步的零第三方私有 AI 工作台</b><br/>
+  📱 原生安卓 (Rust 核心 + Kotlin) · 🖥️ Windows 桌面端 (Electron) · ☁️ Open WebUI 服务端 MCP 与双端历史同步 · 🎙️ 零第三方离线语音
 </p>
 
 <p align="center">
-  <a href="https://github.com/sixgod-Code/local-ai/releases/latest"><img src="https://img.shields.io/github/v/release/sixgod-Code/local-ai?color=38BDF8" alt="Release" /></a>
+  <a href="https://github.com/sixgod-Code/local-ai/releases/latest"><img src="https://img.shields.io/github/v/release/sixgod-Code/local-ai?color=FF334B" alt="Release" /></a>
   <img src="https://img.shields.io/badge/Rust_Core-1.101%2B-DEA584?logo=rust" alt="Rust Core" />
-  <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026--35)-34D399?logo=android" alt="Android" />
+  <img src="https://img.shields.io/badge/Android-8.0%2B-34D399?logo=android" alt="Android" />
+  <img src="https://img.shields.io/badge/Windows-x64_Portable-F3F4F6?logo=windows" alt="Windows" />
   <img src="https://img.shields.io/badge/License-MIT-6366F1" alt="MIT License" />
 </p>
 
 ---
 
-> **Local AI** 将原先的 `SixGod AI`（轻量文字/PK 客户端）与 `自建AI对话`（离线语音通话客户端）全面合并重构为统一旗舰版：底层以 **Rust 原生库（`liblocalai_core.so`）** 驱动音频 DSP、流式思考解析、低延迟分句与全文检索，上层保持 100% 原生安卓丝滑交互，并新增 **视觉识图** 与 **Streamable HTTP MCP 工具调用**。
+> **Local AI v3.0** 将移动端（Rust 原生核心 + Kotlin）与桌面端（原 `LumenChat` 重构为 `desktop/`）正式合二为一：统一采用仿 Antigravity 的极简深曜石界面与全新红色小怪兽品牌图标，双端均原生支持 **OpenAI `/v1` 直连**、**Open WebUI 后端模式（服务端 MCP + 双端会话云同步）** 与 **多模型并发 PK**。
+
+### 仓库结构
+- `app/` + `rust-core/`：原生安卓客户端（6.4 MB，Rust JNI 音频 DSP / 流式解析 / 视觉与 PDF / 零第三方离线语音 / 系统分享直达 / 前台服务保活）
+- `desktop/`：Windows 桌面端客户端（支持 `npm start` 网页模式与 `npm run build:exe` 单文件便携版 `Local AI.exe`，内置 KaTeX / Highlight.js / Open WebUI 云同步）
+- `server/`：可选私有服务端套件（100% 离线 SenseVoice + Kokoro 语音网关、透明 `-web` SearXNG 联网代理、Streamable HTTP MCP 示例）
 
 ---
 

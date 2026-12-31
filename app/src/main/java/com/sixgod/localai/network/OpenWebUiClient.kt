@@ -175,7 +175,17 @@ class OpenWebUiClient {
                     if (!resp.isSuccessful) {
                         return@withContext null to "登录失败 HTTP ${resp.code}: ${body.take(180)}"
                     }
-                    val token = JSONObject(body).optNonNullString("token")
+                    var token = JSONObject(body).optNonNullString("token")
+                    if (token.isBlank()) {
+                        for (cookie in resp.headers("Set-Cookie")) {
+                            val m = Regex("""token=([^;]+)""").find(cookie)
+                            val candidate = m?.groupValues?.getOrNull(1)?.trim('"').orEmpty()
+                            if (candidate.length > 20) {
+                                token = candidate
+                                break
+                            }
+                        }
+                    }
                     if (token.isBlank()) null to "登录响应未返回 token" else token to null
                 }
             } catch (e: Exception) {
@@ -815,27 +825,55 @@ class OpenWebUiClient {
                         val modelsArr = chatObj.optJSONArray("models")
                         val modelId = modelsArr?.optString(0).orEmpty().ifBlank { node.models.firstOrNull().orEmpty() }
                         val msgs = mutableListOf<ChatMessage>()
-                        val rawMsgs = chatObj.optJSONArray("messages")
-                        if (rawMsgs != null && rawMsgs.length() > 0) {
-                            for (j in 0 until rawMsgs.length()) {
-                                val m = rawMsgs.optJSONObject(j) ?: continue
-                                val roleStr = m.optNonNullString("role")
-                                val rawContent = m.optNonNullString("content")
-                                if (roleStr == "user") {
-                                    msgs.add(ChatMessage(role = MessageRole.USER, content = rawContent))
-                                } else if (roleStr == "assistant") {
-                                    val parsed = parseRichOpenWebUiContent(rawContent, "${node.name} · 服务端MCP")
-                                    msgs.add(
-                                        ChatMessage(
-                                            role = MessageRole.ASSISTANT,
-                                            content = parsed.content,
-                                            thinking = parsed.thinking,
-                                            modelId = m.optNonNullString("model").ifBlank { modelId },
-                                            nodeName = node.name,
-                                            toolTraces = parsed.traces.toMutableList()
-                                        )
-                                    )
+                        val orderedRaw = mutableListOf<JSONObject>()
+                        val histObj = chatObj.optJSONObject("history")
+                        val histMap = histObj?.optJSONObject("messages")
+                        if (histMap != null && histMap.length() > 0) {
+                            val chain = mutableListOf<JSONObject>()
+                            val seen = HashSet<String>()
+                            var curId = histObj.optNonNullString("currentId")
+                            while (curId.isNotBlank() && histMap.has(curId) && seen.add(curId)) {
+                                val nodeObj = histMap.optJSONObject(curId) ?: break
+                                chain.add(nodeObj)
+                                curId = nodeObj.optNonNullString("parentId")
+                            }
+                            if (chain.isNotEmpty()) {
+                                orderedRaw.addAll(chain.reversed())
+                            } else {
+                                val all = mutableListOf<JSONObject>()
+                                val keys = histMap.keys()
+                                while (keys.hasNext()) {
+                                    histMap.optJSONObject(keys.next())?.let { all.add(it) }
                                 }
+                                all.sortBy { it.optLong("timestamp", 0L) }
+                                orderedRaw.addAll(all)
+                            }
+                        }
+                        if (orderedRaw.isEmpty()) {
+                            val rawMsgs = chatObj.optJSONArray("messages")
+                            if (rawMsgs != null) {
+                                for (j in 0 until rawMsgs.length()) {
+                                    rawMsgs.optJSONObject(j)?.let { orderedRaw.add(it) }
+                                }
+                            }
+                        }
+                        for (m in orderedRaw) {
+                            val roleStr = m.optNonNullString("role")
+                            val rawContent = m.optNonNullString("content")
+                            if (roleStr == "user") {
+                                msgs.add(ChatMessage(role = MessageRole.USER, content = rawContent))
+                            } else if (roleStr == "assistant") {
+                                val parsed = parseRichOpenWebUiContent(rawContent, "${node.name} · 服务端MCP")
+                                msgs.add(
+                                    ChatMessage(
+                                        role = MessageRole.ASSISTANT,
+                                        content = parsed.content,
+                                        thinking = parsed.thinking,
+                                        modelId = m.optNonNullString("model").ifBlank { modelId },
+                                        nodeName = node.name,
+                                        toolTraces = parsed.traces.toMutableList()
+                                    )
+                                )
                             }
                         }
                         synced.add(
