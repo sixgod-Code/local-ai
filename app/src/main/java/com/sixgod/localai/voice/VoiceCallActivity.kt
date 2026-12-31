@@ -308,9 +308,29 @@ class VoiceCallActivity : AppCompatActivity() {
         }
     }
 
+    private fun extractHost(url: String): String = runCatching {
+        val normalized = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+        java.net.URI(normalized.trim()).host.orEmpty().lowercase()
+    }.getOrDefault("")
+
+    /**
+     * Voice calls use /v1/audio endpoints (STT/TTS) + direct low-latency SSE /v1/chat/completions.
+     * When the active chat node is an Open WebUI node (whose apiKey is a WebUI JWT rather than the /v1 gateway key),
+     * automatically route voice traffic to the same-host direct OpenAI /v1 node (or any enabled direct /v1 node).
+     */
     private fun resolveCurrentNode(): ServerNode? {
-        return nodes.firstOrNull { it.id == currentSession.selectedNodeId && it.enabled }
+        val current = nodes.firstOrNull { it.id == currentSession.selectedNodeId && it.enabled }
             ?: nodes.firstOrNull { it.enabled && it.models.isNotEmpty() }
+            ?: return null
+        if (!current.isOpenWebUi) return current
+        val host = extractHost(current.baseUrl)
+        if (host.isNotBlank()) {
+            val sameHostDirect = nodes.firstOrNull {
+                it.enabled && !it.isOpenWebUi && extractHost(it.baseUrl) == host
+            }
+            if (sameHostDirect != null) return sameHostDirect
+        }
+        return nodes.firstOrNull { it.enabled && !it.isOpenWebUi && it.models.isNotEmpty() } ?: current
     }
 
     private fun refreshTopControls() {
