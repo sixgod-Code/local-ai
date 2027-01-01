@@ -281,17 +281,22 @@ class OpenWebUiClient {
 
     /**
      * Prepares the remote Open WebUI chat with full history + an empty assistant placeholder (`done=false`)
-     * so Open WebUI v0.14.3's async MCP task pipeline writes live progress and final output right into it.
+     * so Open WebUI v0.14+ async MCP task pipeline writes live progress and final output right into it.
+     * Automatically handles 401 token refresh AND falls back to /api/v1/chats/new if existingChatId was deleted.
+     * Returns Pair(remoteChatId, refreshedTokenOrNull).
      */
-    private fun prepareRemoteChatWithPlaceholder(
+    private suspend fun prepareRemoteChatWithPlaceholder(
         origin: String,
-        token: String,
+        node: ServerNode,
+        initialToken: String,
         existingChatId: String,
         title: String,
         modelId: String,
         history: List<ApiMessage>,
         assistantMsgId: String
-    ): String {
+    ): Pair<String, String?> {
+        var token = initialToken
+        var refreshedToken: String? = null
         val historyMsgsObj = JSONObject()
         val msgListArr = JSONArray()
         var parentId: String? = null
@@ -336,7 +341,7 @@ class OpenWebUiClient {
         historyMsgsObj.put(assistantMsgId, asstObj)
         msgListArr.put(asstObj)
 
-        val payload = JSONObject().apply {
+        val payloadStr = JSONObject().apply {
             put("chat", JSONObject().apply {
                 put("title", title.ifBlank { "Local AI 对话" })
                 put("models", JSONArray().apply { put(modelId) })
@@ -346,24 +351,56 @@ class OpenWebUiClient {
                 })
                 put("messages", msgListArr)
             })
+        }.toString()
+
+        fun postChat(url: String, tok: String): Pair<Int, String> {
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $tok")
+                .post(payloadStr.toRequestBody(jsonType))
+                .build()
+            return runCatching {
+                client.newCall(req).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+            }.getOrDefault(0 to "")
         }
 
-        val url = if (existingChatId.isNotBlank()) {
-            "$origin/api/v1/chats/$existingChatId"
-        } else {
-            "$origin/api/v1/chats/new"
-        }
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-            .post(payload.toString().toRequestBody(jsonType))
-            .build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) existingChatId
-                else JSONObject(resp.body?.string().orEmpty()).optNonNullString("id").ifBlank { existingChatId }
+        if (existingChatId.isNotBlank()) {
+            var (code, body) = postChat("$origin/api/v1/chats/$existingChatId", token)
+            if (code == 401 && node.email.isNotBlank() && node.password.isNotBlank()) {
+                val (newTok, _) = signIn(origin, node.email, node.password)
+                if (newTok != null) {
+                    token = newTok
+                    refreshedToken = newTok
+                    val retry = postChat("$origin/api/v1/chats/$existingChatId", token)
+                    code = retry.first
+                    body = retry.second
+                }
             }
-        }.getOrDefault(existingChatId)
+            if (code in 200..299) {
+                val id = runCatching { JSONObject(body).optNonNullString("id") }.getOrDefault("")
+                if (id.isNotBlank()) return id to refreshedToken
+                return existingChatId to refreshedToken
+            }
+            // Existing remote chat was deleted or inaccessible (401/404): fall through to create a fresh chat
+        }
+
+        var (newCode, newBody) = postChat("$origin/api/v1/chats/new", token)
+        if (newCode == 401 && node.email.isNotBlank() && node.password.isNotBlank()) {
+            val (newTok, _) = signIn(origin, node.email, node.password)
+            if (newTok != null) {
+                token = newTok
+                refreshedToken = newTok
+                val retry = postChat("$origin/api/v1/chats/new", token)
+                newCode = retry.first
+                newBody = retry.second
+            }
+        }
+        val createdId = if (newCode in 200..299) {
+            runCatching { JSONObject(newBody).optNonNullString("id") }.getOrDefault("")
+        } else ""
+        return createdId to refreshedToken
     }
 
     /**
@@ -379,6 +416,7 @@ class OpenWebUiClient {
         settings: AppSettings,
         onTokenRefreshed: suspend (String) -> Unit,
         onRemoteChatLinked: suspend (String) -> Unit,
+        onRemoteMessageCreated: (suspend (String, String) -> Unit)? = null,
         onToolTraceUpdate: (suspend (ToolCallTrace) -> Unit)? = null,
         onCallCreated: (Call) -> Unit,
         onProgress: suspend (StreamProgress) -> Unit,
@@ -405,44 +443,33 @@ class OpenWebUiClient {
             })
         }
         history.forEach { msg ->
-            if (!msg.imageBase64.isNullOrBlank() && msg.role == "user") {
-                val parts = JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("type", "text")
-                        put("text", msg.content.ifBlank { "请描述并分析这张图片。" })
-                    })
-                    put(JSONObject().apply {
-                        put("type", "image_url")
-                        put("image_url", JSONObject().apply {
-                            put("url", "data:${msg.imageMimeType};base64,${msg.imageBase64}")
-                        })
-                    })
-                }
-                messagesArr.put(JSONObject().apply {
-                    put("role", "user")
-                    put("content", parts)
-                })
-            } else {
-                messagesArr.put(JSONObject().apply {
-                    put("role", msg.role)
-                    put("content", msg.content)
-                })
-            }
+            messagesArr.put(JSONObject().apply {
+                put("role", msg.role)
+                put("content", msg.content)
+            })
         }
 
         val assistantMsgId = UUID.randomUUID().toString()
         val existingRemoteId = if (session.remoteNodeId == node.id) session.remoteChatId else ""
-        val remoteChatId = prepareRemoteChatWithPlaceholder(
+        val (remoteChatId, prepNewToken) = prepareRemoteChatWithPlaceholder(
             origin = origin,
-            token = token,
+            node = node,
+            initialToken = token,
             existingChatId = existingRemoteId,
             title = session.title,
             modelId = modelId,
             history = history,
             assistantMsgId = assistantMsgId
         )
+        if (prepNewToken != null) {
+            token = prepNewToken
+            withContext(Dispatchers.Main.immediate) { onTokenRefreshed(prepNewToken) }
+        }
         if (remoteChatId.isNotBlank() && remoteChatId != session.remoteChatId) {
             withContext(Dispatchers.Main.immediate) { onRemoteChatLinked(remoteChatId) }
+        }
+        if (remoteChatId.isNotBlank() && onRemoteMessageCreated != null) {
+            withContext(Dispatchers.Main.immediate) { onRemoteMessageCreated(remoteChatId, assistantMsgId) }
         }
 
         val sessionId = "localai-${UUID.randomUUID().toString().take(12)}"
@@ -624,44 +651,60 @@ class OpenWebUiClient {
 
             if (isAsyncRunMode && remoteChatId.isNotBlank()) {
                 // Poll Open WebUI chat record until server-side MCP + LLM pipeline sets done=true
-                val pollMaxAttempts = 220 // up to ~3.5 minutes for multi-turn MCP tasks
+                val pollMaxAttempts = 600 // up to ~10 minutes for multi-turn MCP / scraping tasks
                 var lastRawContent = ""
                 var lastStatusDesc = if (serverToolIds.isNotEmpty()) "服务端 Root MCP 执行中…" else "云端推理中…"
                 var completed = false
 
                 for (attempt in 1..pollMaxAttempts) {
                     if (!isActive) return@withContext
-                    delay(if (attempt <= 4) 700L else 950L)
+                    delay(if (attempt <= 4) 700L else 1000L)
                     if (!isActive) return@withContext
 
-                    val pollReq = Request.Builder()
-                        .url("$origin/api/v1/chats/$remoteChatId")
-                        .header("Authorization", "Bearer $token")
-                        .get()
-                        .build()
-                    val pollCall = client.newCall(pollReq)
-                    onCallCreated(pollCall)
+                    fun execPoll(tok: String): Pair<Int, String> {
+                        val pollReq = Request.Builder()
+                            .url("$origin/api/v1/chats/$remoteChatId")
+                            .header("Authorization", "Bearer $tok")
+                            .get()
+                            .build()
+                        val pollCall = client.newCall(pollReq)
+                        onCallCreated(pollCall)
+                        return runCatching {
+                            pollCall.execute().use { pr ->
+                                pr.code to pr.body?.string().orEmpty()
+                            }
+                        }.getOrDefault(0 to "")
+                    }
+
+                    var (pCode, pBody) = execPoll(token.orEmpty())
+                    if (pCode == 401 && node.email.isNotBlank() && node.password.isNotBlank()) {
+                        val (newTok, _) = signIn(origin, node.email, node.password)
+                        if (newTok != null) {
+                            token = newTok
+                            withContext(Dispatchers.Main.immediate) { onTokenRefreshed(newTok) }
+                            val retry = execPoll(newTok)
+                            pCode = retry.first
+                            pBody = retry.second
+                        }
+                    }
 
                     var msgObj: JSONObject? = null
-                    runCatching {
-                        pollCall.execute().use { pr ->
-                            if (pr.isSuccessful) {
-                                val root = JSONObject(pr.body?.string().orEmpty())
-                                val chatObj = root.optJSONObject("chat")
-                                val histMsgs = chatObj?.optJSONObject("history")?.optJSONObject("messages")
-                                msgObj = histMsgs?.optJSONObject(assistantMsgId)
-                                if (msgObj == null) {
-                                    // Fallback to latest assistant message in messages array
-                                    val arr = chatObj?.optJSONArray("messages")
-                                    if (arr != null) {
-                                        for (k in arr.length() - 1 downTo 0) {
-                                            val candidate = arr.optJSONObject(k)
-                                            if (candidate?.optNonNullString("id") == assistantMsgId ||
-                                                candidate?.optNonNullString("role") == "assistant"
-                                            ) {
-                                                msgObj = candidate
-                                                break
-                                            }
+                    if (pCode in 200..299 && pBody.isNotBlank()) {
+                        runCatching {
+                            val root = JSONObject(pBody)
+                            val chatObj = root.optJSONObject("chat")
+                            val histMsgs = chatObj?.optJSONObject("history")?.optJSONObject("messages")
+                            msgObj = histMsgs?.optJSONObject(assistantMsgId)
+                            if (msgObj == null) {
+                                val arr = chatObj?.optJSONArray("messages")
+                                if (arr != null) {
+                                    for (k in arr.length() - 1 downTo 0) {
+                                        val candidate = arr.optJSONObject(k)
+                                        if (candidate?.optNonNullString("id") == assistantMsgId ||
+                                            candidate?.optNonNullString("role") == "assistant"
+                                        ) {
+                                            msgObj = candidate
+                                            break
                                         }
                                     }
                                 }
@@ -768,6 +811,146 @@ class OpenWebUiClient {
             withContext(Dispatchers.Main.immediate) {
                 onError("Open WebUI 请求失败: ${e.message ?: e.javaClass.simpleName}")
             }
+        }
+    }
+
+    /**
+     * Resumes polling an existing in-flight or already-completed Open WebUI remote message
+     * after the Android app process was killed or restarted.
+     */
+    suspend fun pollExistingRemoteMessage(
+        node: ServerNode,
+        remoteChatId: String,
+        assistantMsgId: String,
+        onTokenRefreshed: suspend (String) -> Unit,
+        onToolTraceUpdate: (suspend (ToolCallTrace) -> Unit)? = null,
+        onCallCreated: (Call) -> Unit,
+        onProgress: suspend (StreamProgress) -> Unit,
+        onComplete: suspend (StreamProgress) -> Unit,
+        onError: suspend (String) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val origin = normalizeOrigin(node.baseUrl)
+        val overallStart = SystemClock.elapsedRealtime()
+        var (token, authErr) = resolveToken(node, forceRefresh = node.apiKey.isBlank())
+        if (token == null) {
+            withContext(Dispatchers.Main.immediate) { onError(authErr ?: "Open WebUI 认证失败") }
+            return@withContext
+        }
+        if (token != node.apiKey.trim()) {
+            withContext(Dispatchers.Main.immediate) { onTokenRefreshed(token) }
+        }
+
+        val serverLabel = "${node.name} · 服务端MCP"
+        val emittedTraces = linkedMapOf<String, ToolCallTrace>()
+        var lastRawContent = ""
+        var finalProgress = StreamProgress("", "", "续接云端回复…", 0.0, 0, 1L)
+        var completed = false
+
+        try {
+            for (attempt in 1..600) {
+                if (!isActive) return@withContext
+                if (attempt > 1) delay(1000L)
+                if (!isActive) return@withContext
+
+                fun execPoll(tok: String): Pair<Int, String> {
+                    val req = Request.Builder()
+                        .url("$origin/api/v1/chats/$remoteChatId")
+                        .header("Authorization", "Bearer $tok")
+                        .get()
+                        .build()
+                    val call = client.newCall(req)
+                    onCallCreated(call)
+                    return runCatching {
+                        call.execute().use { r -> r.code to r.body?.string().orEmpty() }
+                    }.getOrDefault(0 to "")
+                }
+
+                var (code, body) = execPoll(token.orEmpty())
+                if (code == 401 && node.email.isNotBlank() && node.password.isNotBlank()) {
+                    val (newTok, _) = signIn(origin, node.email, node.password)
+                    if (newTok != null) {
+                        token = newTok
+                        withContext(Dispatchers.Main.immediate) { onTokenRefreshed(newTok) }
+                        val retry = execPoll(newTok)
+                        code = retry.first
+                        body = retry.second
+                    }
+                }
+                if (code == 404) {
+                    withContext(Dispatchers.Main.immediate) { onError("云端会话已不存在") }
+                    return@withContext
+                }
+                if (code !in 200..299 || body.isBlank()) continue
+
+                val msgObj = runCatching {
+                    val root = JSONObject(body)
+                    val chatObj = root.optJSONObject("chat")
+                    val histMsgs = chatObj?.optJSONObject("history")?.optJSONObject("messages")
+                    var found = histMsgs?.optJSONObject(assistantMsgId)
+                    if (found == null) {
+                        val arr = chatObj?.optJSONArray("messages")
+                        if (arr != null) {
+                            for (k in arr.length() - 1 downTo 0) {
+                                val cand = arr.optJSONObject(k)
+                                if (cand?.optNonNullString("id") == assistantMsgId ||
+                                    cand?.optNonNullString("role") == "assistant"
+                                ) {
+                                    found = cand
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    found
+                }.getOrNull() ?: continue
+
+                val rawContent = msgObj.optNonNullString("content")
+                val doneFlag = msgObj.optBoolean("done", false)
+                val errObj = msgObj.optJSONObject("error")
+                val errMsg = errObj?.optNonNullString("content").orEmpty()
+                    .ifBlank { msgObj.optNonNullString("error") }
+
+                val parsed = parseRichOpenWebUiContent(rawContent, serverLabel)
+                if (parsed.traces.isNotEmpty() && onToolTraceUpdate != null) {
+                    for (tr in parsed.traces) {
+                        val prev = emittedTraces[tr.id]
+                        if (prev == null || prev.status != tr.status || prev.resultText != tr.resultText) {
+                            emittedTraces[tr.id] = tr
+                            withContext(Dispatchers.Main.immediate) { onToolTraceUpdate(tr) }
+                        }
+                    }
+                }
+
+                val elapsed = (SystemClock.elapsedRealtime() - overallStart).coerceAtLeast(1L)
+                val snap = StreamProgress(
+                    content = parsed.content,
+                    thinking = parsed.thinking,
+                    statusText = if (doneFlag) "云端已续接完成" else "云端后台生成中…",
+                    tokensPerSec = 0.0,
+                    tokenCount = (parsed.content.length / 2).coerceAtLeast(if (rawContent.isNotEmpty()) 1 else 0),
+                    elapsedMs = elapsed
+                )
+                finalProgress = snap
+                if (rawContent != lastRawContent || doneFlag) {
+                    lastRawContent = rawContent
+                    withContext(Dispatchers.Main.immediate) { onProgress(snap) }
+                }
+                if (errMsg.isNotBlank()) {
+                    withContext(Dispatchers.Main.immediate) { onError("Open WebUI: $errMsg") }
+                    return@withContext
+                }
+                if (doneFlag) {
+                    completed = true
+                    break
+                }
+            }
+            if (!completed && finalProgress.content.isBlank() && finalProgress.thinking.isBlank()) {
+                withContext(Dispatchers.Main.immediate) { onError("云端后台任务超时未返回内容") }
+                return@withContext
+            }
+            withContext(Dispatchers.Main.immediate) { onComplete(finalProgress) }
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main.immediate) { onError("云端续接失败: ${e.message ?: e.javaClass.simpleName}") }
         }
     }
 

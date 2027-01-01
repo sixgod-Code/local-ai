@@ -54,10 +54,7 @@ const dom = {
   btnScrollBottom: $('#btn-scroll-bottom'),
 
   composerCard: $('#composer-card'),
-  attachmentsBar: $('#attachments-bar'),
   chatInput: $('#chat-input'),
-  fileInput: $('#file-input'),
-  btnAttach: $('#btn-attach'),
   btnComposerClearCtx: $('#btn-composer-clear-ctx'),
   composerMeta: $('#composer-meta'),
   btnSend: $('#btn-send'),
@@ -415,28 +412,7 @@ function buildContextMessages(conv, upToMessageIndexExclusive) {
 }
 
 function formatUserMessageForApi(msg) {
-  const atts = msg.attachments || [];
-  const textFiles = atts.filter((a) => a.kind === 'text');
-  const images = atts.filter((a) => a.kind === 'image');
-
-  let combinedText = msg.content || '';
-  if (textFiles.length) {
-    const fileBlocks = textFiles
-      .map((f) => `\n\n[附件文件: ${f.name}]\n\`\`\`\n${f.text}\n\`\`\``)
-      .join('');
-    combinedText = `${combinedText}${fileBlocks}`.trim();
-  }
-
-  if (!images.length) {
-    return { role: 'user', content: combinedText };
-  }
-
-  const parts = [];
-  if (combinedText) parts.push({ type: 'text', text: combinedText });
-  for (const img of images) {
-    parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
-  }
-  return { role: 'user', content: parts };
+  return { role: 'user', content: String(msg.content || '') };
 }
 
 function autoTitleFromText(text) {
@@ -601,8 +577,7 @@ async function sendMessage() {
   if (state.activeStreams.size > 0) return;
 
   const text = dom.chatInput.value.trim();
-  const atts = [...state.pendingAttachments];
-  if (!text && !atts.length) return;
+  if (!text) return;
 
   const targets = getSelectedTargets();
   if (!targets.length) {
@@ -613,14 +588,13 @@ async function sendMessage() {
 
   const conv = ensureActiveConv();
   if (conv.messages.length === 0 && conv.title === '新对话') {
-    conv.title = autoTitleFromText(text || atts[0]?.name || '新对话');
+    conv.title = autoTitleFromText(text);
   }
 
   const userMsg = {
     id: uid('m'),
     role: 'user',
     content: text,
-    attachments: atts,
     createdAt: Date.now(),
   };
 
@@ -648,8 +622,6 @@ async function sendMessage() {
 
   dom.chatInput.value = '';
   autoResizeTextarea();
-  state.pendingAttachments = [];
-  renderAttachmentsBar();
   state.userScrolledUp = false;
 
   persistConversations();
@@ -667,7 +639,6 @@ function renderAll() {
   renderTopbar();
   renderMessages();
   renderParamsDrawer();
-  renderAttachmentsBar();
 }
 
 function renderSidebar() {
@@ -1510,70 +1481,6 @@ function renderParamsDrawer() {
   dom.paramExpandThinking.checked = Boolean(prefs.expandThinking);
 }
 
-// ======================== Attachments ========================
-function renderAttachmentsBar() {
-  if (!state.pendingAttachments.length) {
-    dom.attachmentsBar.hidden = true;
-    dom.attachmentsBar.innerHTML = '';
-    return;
-  }
-  dom.attachmentsBar.hidden = false;
-  dom.attachmentsBar.innerHTML = '';
-
-  for (const att of state.pendingAttachments) {
-    const item = document.createElement('div');
-    item.className = 'attachment-item';
-    item.innerHTML = `
-      ${att.kind === 'image' ? `<img src="${att.dataUrl}" alt="">` : '<span>📄</span>'}
-      <span class="attachment-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
-      <button type="button" class="attachment-remove" aria-label="移除附件">×</button>
-    `;
-    item.querySelector('.attachment-remove').addEventListener('click', () => {
-      state.pendingAttachments = state.pendingAttachments.filter((x) => x.id !== att.id);
-      renderAttachmentsBar();
-    });
-    dom.attachmentsBar.appendChild(item);
-  }
-}
-
-async function ingestFiles(fileList) {
-  for (const file of Array.from(fileList || [])) {
-    if (file.type.startsWith('image/')) {
-      if (file.size > 10 * 1024 * 1024) {
-        toast(`图片 ${file.name} 超过 10MB 限制`, 'err');
-        continue;
-      }
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-      state.pendingAttachments.push({
-        id: uid('att'),
-        kind: 'image',
-        name: file.name || '粘贴截图.png',
-        dataUrl,
-        size: file.size,
-      });
-    } else {
-      if (file.size > 512 * 1024) {
-        toast(`文本文件 ${file.name} 超过 512KB，建议分段粘贴`, 'err');
-        continue;
-      }
-      const text = await file.text();
-      state.pendingAttachments.push({
-        id: uid('att'),
-        kind: 'text',
-        name: file.name,
-        text,
-        size: file.size,
-      });
-    }
-  }
-  renderAttachmentsBar();
-}
-
 // ======================== Markdown Export ========================
 function exportCurrentConversationMarkdown() {
   const conv = getActiveConv();
@@ -2190,43 +2097,6 @@ async function syncCloudConversations() {
     } else if (sendKey === 'ctrl-enter' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       sendMessage();
-    }
-  });
-
-  // Paste images directly into composer
-  dom.chatInput.addEventListener('paste', (e) => {
-    const items = Array.from(e.clipboardData?.items || []);
-    const files = items
-      .filter((it) => it.kind === 'file')
-      .map((it) => it.getAsFile())
-      .filter(Boolean);
-    if (files.length) {
-      e.preventDefault();
-      ingestFiles(files);
-    }
-  });
-
-  // Drag & drop files onto composer
-  dom.composerCard.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    dom.composerCard.classList.add('is-dragover');
-  });
-  dom.composerCard.addEventListener('dragleave', () => {
-    dom.composerCard.classList.remove('is-dragover');
-  });
-  dom.composerCard.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dom.composerCard.classList.remove('is-dragover');
-    if (e.dataTransfer?.files?.length) {
-      ingestFiles(e.dataTransfer.files);
-    }
-  });
-
-  dom.btnAttach.addEventListener('click', () => dom.fileInput.click());
-  dom.fileInput.addEventListener('change', () => {
-    if (dom.fileInput.files?.length) {
-      ingestFiles(dom.fileInput.files);
-      dom.fileInput.value = '';
     }
   });
 

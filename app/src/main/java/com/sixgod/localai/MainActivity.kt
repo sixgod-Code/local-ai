@@ -8,10 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
@@ -20,7 +17,6 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.ImageButton
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -28,7 +24,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -41,7 +36,6 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.sixgod.localai.core.RustCore
 import com.sixgod.localai.data.AppSettings
 import com.sixgod.localai.data.AssistantPreset
-import com.sixgod.localai.data.AttachmentExtractor
 import com.sixgod.localai.data.ChatMessage
 import com.sixgod.localai.data.ChatSession
 import com.sixgod.localai.data.CompareEntry
@@ -55,6 +49,7 @@ import com.sixgod.localai.network.McpClient
 import com.sixgod.localai.network.McpToolSpec
 import com.sixgod.localai.network.OpenAiClient
 import com.sixgod.localai.network.OpenWebUiClient
+import com.sixgod.localai.service.GenerationManager
 import com.sixgod.localai.service.GenerationService
 import com.sixgod.localai.ui.ChatAdapter
 import com.sixgod.localai.ui.GuideSheet
@@ -64,20 +59,13 @@ import com.sixgod.localai.ui.SessionAdapter
 import com.sixgod.localai.voice.VoiceCallActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
-import okhttp3.Call
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.util.Collections
 import kotlin.coroutines.resume
-import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
@@ -112,26 +100,52 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etInput: EditText
     private lateinit var etSearchSessions: EditText
     private lateinit var btnSend: ImageButton
-    private lateinit var layoutImagePreview: View
-    private lateinit var ivAttachedPreview: ImageView
-    private lateinit var tvAttachedMeta: TextView
 
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var sessionAdapter: SessionAdapter
     private lateinit var layoutManager: LinearLayoutManager
 
-    private val activeCalls = Collections.synchronizedList(mutableListOf<Call>())
-    private var activeJob: Job? = null
-    private var isGenerating = false
-    private var currentGenId = 0L
-    private var lastNotifUpdateMs = 0L
-
-    private var pendingImageBytes: ByteArray? = null
-    private var pendingImageBitmap: Bitmap? = null
-    private var pendingAttachmentName: String? = null
-    private var pendingAttachmentText: String? = null
-    private var cameraPhotoUri: Uri? = null
     private var searchQuery: String = ""
+
+    private val isGenerating: Boolean
+        get() = GenerationManager.isGenerating
+
+    private val generationListener = object : GenerationManager.UiListener {
+        override fun onMessageUpdated(sessionId: String, msgIndex: Int, payloadOnly: Boolean) {
+            if (isFinishing || isDestroyed) return
+            if (currentSession.id == sessionId && msgIndex in currentSession.messages.indices) {
+                if (payloadOnly) {
+                    chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
+                } else {
+                    chatAdapter.notifyItemChanged(msgIndex)
+                }
+                scrollToBottom(force = false)
+            }
+        }
+
+        override fun onGenerationStateChanged(generating: Boolean) {
+            if (isFinishing || isDestroyed) return
+            refreshHeaderAndBanner()
+        }
+
+        override fun onSessionsChanged() {
+            if (isFinishing || isDestroyed) return
+            attachChatAdapter()
+            refreshAllUi()
+            if (currentSession.messages.isNotEmpty()) {
+                scrollToBottom(force = false)
+            }
+        }
+
+        override fun onNodeTokenUpdated(nodeId: String, newToken: String) {
+            val idx = nodes.indexOfFirst { it.id == nodeId }
+            if (idx >= 0) nodes[idx] = nodes[idx].copy(apiKey = newToken)
+        }
+
+        override suspend fun onToolApprovalRequested(spec: McpToolSpec, argsJson: String): Boolean {
+            return if (isFinishing || isDestroyed) true else askToolApproval(spec, argsJson)
+        }
+    }
 
     private val notificationCancelReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -145,27 +159,6 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* optional: foreground service still runs cleanly */ }
 
-    private val imagePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri != null) scope.launch { attachImageFromUri(uri) }
-    }
-
-    private val cameraLauncher = registerForActivityResult(
-        ActivityResultContracts.TakePicture()
-    ) { ok: Boolean ->
-        val uri = cameraPhotoUri
-        if (ok && uri != null) {
-            scope.launch { attachImageFromUri(uri) }
-        }
-    }
-
-    private val documentPickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) scope.launch { attachDocumentFromUri(uri) }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -175,13 +168,20 @@ class MainActivity : AppCompatActivity() {
         mcpServers.addAll(repo.loadMcpServers())
         presets.addAll(repo.loadPresets())
         settings = repo.loadSettings()
-        sessions.addAll(repo.loadSessions())
 
-        if (sessions.isEmpty()) {
-            currentSession = createFreshSession()
-            sessions.add(0, currentSession)
+        val liveSessions = GenerationManager.getLiveSessionsIfActive()
+        if (liveSessions != null && liveSessions.isNotEmpty()) {
+            sessions.addAll(liveSessions)
+            val activeSid = GenerationManager.activeSessionId
+            currentSession = sessions.firstOrNull { it.id == activeSid } ?: sessions.first()
         } else {
-            currentSession = sessions.first()
+            sessions.addAll(repo.loadSessions())
+            if (sessions.isEmpty()) {
+                currentSession = createFreshSession()
+                sessions.add(0, currentSession)
+            } else {
+                currentSession = sessions.first()
+            }
         }
         ensureValidModelSelection()
 
@@ -189,10 +189,28 @@ class MainActivity : AppCompatActivity() {
         applySafeSystemInsets()
         setupListeners()
         registerCancelReceiver()
+        GenerationManager.attachListener(generationListener, sessions, nodes)
         refreshAllUi()
 
         if (nodes.any { it.enabled && it.models.isEmpty() }) {
             syncAllNodesSilently()
+        }
+
+        // If the OS killed the app while an Open WebUI server task was running, seamlessly resume polling it
+        if (!isGenerating) {
+            val resumed = GenerationManager.resumePendingOpenWebUiIfAny(this, sessions, nodes)
+            if (resumed) {
+                val activeSid = GenerationManager.activeSessionId
+                sessions.firstOrNull { it.id == activeSid }?.let {
+                    currentSession = it
+                    attachChatAdapter()
+                    refreshAllUi()
+                    if (currentSession.messages.isNotEmpty()) {
+                        rvMessages.scrollToPosition(currentSession.messages.lastIndex)
+                    }
+                }
+                Toast.makeText(this, "已自动续接上次云端后台生成任务", Toast.LENGTH_SHORT).show()
+            }
         }
 
         handleShareIntent(intent)
@@ -217,26 +235,37 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        GenerationManager.attachListener(generationListener, sessions, nodes)
         val activeId = currentSession.id
         settings = repo.loadSettings()
-        val freshSessions = repo.loadSessions()
-        if (freshSessions.isNotEmpty() && !isGenerating) {
-            sessions.clear()
-            sessions.addAll(freshSessions)
-            currentSession = sessions.firstOrNull { it.id == activeId } ?: sessions.first()
-            ensureValidModelSelection()
-            attachChatAdapter()
-            refreshAllUi()
+        if (!isGenerating) {
+            val freshSessions = repo.loadSessions()
+            if (freshSessions.isNotEmpty()) {
+                sessions.clear()
+                sessions.addAll(freshSessions)
+                currentSession = sessions.firstOrNull { it.id == activeId } ?: sessions.first()
+                ensureValidModelSelection()
+                attachChatAdapter()
+                refreshAllUi()
+                if (currentSession.messages.isNotEmpty()) {
+                    rvMessages.scrollToPosition(currentSession.messages.lastIndex)
+                }
+            }
+        } else {
+            // Re-sync live streaming UI immediately on returning to foreground
+            chatAdapter.notifyDataSetChanged()
+            refreshHeaderAndBanner()
             if (currentSession.messages.isNotEmpty()) {
-                rvMessages.scrollToPosition(currentSession.messages.lastIndex)
+                scrollToBottom(force = false)
             }
         }
     }
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(notificationCancelReceiver) }
-        cancelActiveGeneration()
-        GenerationService.stop(this)
+        // IMPORTANT: Only detach UI listener! Do NOT cancel active generation or stop GenerationService,
+        // so closing/swiping the app lets the background service finish and save the reply seamlessly.
+        GenerationManager.detachListener(generationListener)
         scope.cancel()
         super.onDestroy()
     }
@@ -264,47 +293,18 @@ class MainActivity : AppCompatActivity() {
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null || intent.action != Intent.ACTION_SEND) return
         val mime = intent.type.orEmpty().lowercase()
-        startNewSession()
-        when {
-            mime.startsWith("text/") -> {
-                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
-                val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().trim()
-                val combined = listOf(subject, sharedText).filter { it.isNotBlank() }.joinToString("\n")
-                if (combined.isNotBlank()) {
-                    etInput.setText("请帮我分析/总结以下内容：\n\n$combined")
-                    etInput.setSelection(etInput.text.length)
-                    Toast.makeText(this, "已接收系统分享文本，点击发送即可提问", Toast.LENGTH_SHORT).show()
-                }
-            }
-            mime.startsWith("image/") -> {
-                val uri = getSharedStreamUri(intent)
-                if (uri != null) {
-                    scope.launch {
-                        attachImageFromUri(uri)
-                        Toast.makeText(this@MainActivity, "已接收分享图片，可输入问题后发送", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-            else -> {
-                val uri = getSharedStreamUri(intent)
-                if (uri != null) {
-                    scope.launch {
-                        attachDocumentFromUri(uri)
-                        Toast.makeText(this@MainActivity, "已接收分享文档，输入指令后即可分析", Toast.LENGTH_SHORT).show()
-                    }
-                }
+        if (mime.startsWith("text/")) {
+            startNewSession()
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty().trim()
+            val combined = listOf(subject, sharedText).filter { it.isNotBlank() }.joinToString("\n")
+            if (combined.isNotBlank()) {
+                etInput.setText("请帮我分析/总结以下内容：\n\n$combined")
+                etInput.setSelection(etInput.text.length)
+                Toast.makeText(this, "已接收系统分享文本，点击发送即可提问", Toast.LENGTH_SHORT).show()
             }
         }
         intent.action = Intent.ACTION_MAIN
-    }
-
-    @Suppress("DEPRECATION")
-    private fun getSharedStreamUri(intent: Intent): Uri? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        }
     }
 
     private fun applySafeSystemInsets() {
@@ -356,14 +356,11 @@ class MainActivity : AppCompatActivity() {
         etInput = findViewById(R.id.etInput)
         etSearchSessions = findViewById(R.id.etSearchSessions)
         btnSend = findViewById(R.id.btnSend)
-        layoutImagePreview = findViewById(R.id.layoutImagePreview)
-        ivAttachedPreview = findViewById(R.id.ivAttachedPreview)
-        tvAttachedMeta = findViewById(R.id.tvAttachedMeta)
 
         tvWelcomeEngine.text = if (RustCore.isNativeLoaded) {
-            "🦀 ${RustCore.engineVersion()} · 文本 / 视觉 / 语音 / MCP / PK"
+            "🦀 ${RustCore.engineVersion()} · 对话 / 语音 / Root MCP / PK"
         } else {
-            "⚡ Local AI v2.1 · 文本 / 视觉 / 语音 / MCP / PK"
+            "⚡ Local AI v3.0 · 对话 / 语音 / Root MCP / PK"
         }
 
         layoutManager = LinearLayoutManager(this).apply { stackFromEnd = false }
@@ -469,14 +466,6 @@ class MainActivity : AppCompatActivity() {
 
         btnAssistantPreset.setOnClickListener { openAssistantPresetPicker() }
 
-        findViewById<ImageButton>(R.id.btnAttachImage).setOnClickListener {
-            showAttachmentMenu()
-        }
-
-        findViewById<TextView>(R.id.btnRemoveImage).setOnClickListener {
-            clearPendingAttachments()
-        }
-
         findViewById<ImageButton>(R.id.btnVoiceCall).setOnClickListener { openVoiceCall() }
         findViewById<TextView>(R.id.btnWelcomeVoice).setOnClickListener { openVoiceCall() }
 
@@ -506,113 +495,6 @@ class MainActivity : AppCompatActivity() {
             openModelPicker()
         }
         findViewById<TextView>(R.id.btnWelcomeGuide).setOnClickListener { openGuide() }
-    }
-
-    // ── Attachments: Camera + Gallery + Document (TXT/Code/Log/PDF) ──
-
-    private fun showAttachmentMenu() {
-        val items = arrayOf("📷 拍照识图", "🖼️ 从相册选图", "📄 上传文档 (TXT / 日志 / 代码 / PDF)")
-        MaterialAlertDialogBuilder(this)
-            .setTitle("添加附件")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> launchCameraCapture()
-                    1 -> imagePickerLauncher.launch("image/*")
-                    2 -> documentPickerLauncher.launch(arrayOf("text/*", "application/pdf", "application/json", "*/*"))
-                }
-            }
-            .show()
-    }
-
-    private fun launchCameraCapture() {
-        val dir = File(cacheDir, "images").apply { mkdirs() }
-        val file = File(dir, "cam_${System.currentTimeMillis()}.jpg")
-        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-        cameraPhotoUri = uri
-        runCatching { cameraLauncher.launch(uri) }.onFailure {
-            Toast.makeText(this, "无法调用相机: ${it.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private suspend fun attachImageFromUri(uri: Uri) {
-        val result = withContext(Dispatchers.IO) {
-            runCatching {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    val orig = BitmapFactory.decodeStream(stream) ?: return@runCatching null
-                    val maxDim = 1024
-                    val scale = maxDim.toFloat() / max(orig.width, orig.height).toFloat()
-                    val resized = if (scale < 1f) {
-                        Bitmap.createScaledBitmap(
-                            orig,
-                            (orig.width * scale).toInt().coerceAtLeast(1),
-                            (orig.height * scale).toInt().coerceAtLeast(1),
-                            true
-                        )
-                    } else orig
-                    val baos = ByteArrayOutputStream()
-                    resized.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                    resized to baos.toByteArray()
-                }
-            }.getOrNull()
-        }
-        if (result == null) {
-            Toast.makeText(this, "图片读取失败", Toast.LENGTH_SHORT).show()
-            return
-        }
-        pendingImageBitmap = result.first
-        pendingImageBytes = result.second
-        updateAttachmentPreview()
-    }
-
-    private suspend fun attachDocumentFromUri(uri: Uri) {
-        Toast.makeText(this, "正在解析文档…", Toast.LENGTH_SHORT).show()
-        val res = withContext(Dispatchers.IO) { AttachmentExtractor.extract(this@MainActivity, uri) }
-        if (res.error != null) {
-            Toast.makeText(this, res.error, Toast.LENGTH_LONG).show()
-            return
-        }
-        if (res.renderedJpegBytes != null && res.renderedBitmap != null) {
-            pendingImageBitmap = res.renderedBitmap
-            pendingImageBytes = res.renderedJpegBytes
-            pendingAttachmentName = res.displayName
-            pendingAttachmentText = null
-            Toast.makeText(this, "扫描版 PDF 已转为高清首页图供视觉模型识别", Toast.LENGTH_SHORT).show()
-        } else {
-            pendingAttachmentName = res.displayName
-            pendingAttachmentText = res.extractedText
-        }
-        updateAttachmentPreview()
-    }
-
-    private fun updateAttachmentPreview() {
-        val hasImg = pendingImageBytes != null
-        val hasDoc = !pendingAttachmentName.isNullOrBlank()
-        if (!hasImg && !hasDoc) {
-            layoutImagePreview.visibility = View.GONE
-            return
-        }
-        layoutImagePreview.visibility = View.VISIBLE
-        if (hasImg && pendingImageBitmap != null) {
-            ivAttachedPreview.visibility = View.VISIBLE
-            ivAttachedPreview.setImageBitmap(pendingImageBitmap)
-        } else {
-            ivAttachedPreview.visibility = View.GONE
-        }
-        val parts = mutableListOf<String>()
-        if (hasImg) parts.add("🖼️ 图片 (${(pendingImageBytes?.size ?: 0) / 1024} KB)")
-        if (hasDoc) {
-            val chars = pendingAttachmentText?.length ?: 0
-            parts.add(if (chars > 0) "📄 $pendingAttachmentName ($chars 字)" else "📄 $pendingAttachmentName")
-        }
-        tvAttachedMeta.text = parts.joinToString(" · ")
-    }
-
-    private fun clearPendingAttachments() {
-        pendingImageBytes = null
-        pendingImageBitmap = null
-        pendingAttachmentName = null
-        pendingAttachmentText = null
-        layoutImagePreview.visibility = View.GONE
     }
 
     // ── Assistant Role Presets ──
@@ -909,7 +791,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun startNewSession() {
         if (isGenerating) cancelActiveGeneration()
-        clearPendingAttachments()
         val s = createFreshSession()
         sessions.add(0, s)
         switchSession(s)
@@ -1119,25 +1000,7 @@ class MainActivity : AppCompatActivity() {
         currentSession.messages.forEach { m ->
             when (m.role) {
                 MessageRole.USER -> {
-                    val combinedText = if (!m.attachmentText.isNullOrBlank()) {
-                        buildString {
-                            if (m.content.isNotBlank()) append(m.content).append("\n\n")
-                            append("【附带文档: ${m.attachmentName ?: "附件"}】\n```\n")
-                            append(m.attachmentText)
-                            append("\n```")
-                        }
-                    } else {
-                        m.content
-                    }
-                    val imgB64 = repo.loadImageBase64(m.imagePath, m.imageBase64)
-                    list.add(
-                        ApiMessage(
-                            role = "user",
-                            content = combinedText,
-                            imageBase64 = imgB64,
-                            imageMimeType = m.imageMimeType
-                        )
-                    )
+                    list.add(ApiMessage(role = "user", content = m.content))
                 }
                 MessageRole.ASSISTANT -> {
                     if (m.content.isNotBlank()) list.add(ApiMessage("assistant", m.content))
@@ -1155,10 +1018,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendCurrentInput() {
         val text = etInput.text.toString().trim()
-        val imgBytes = pendingImageBytes
-        val docName = pendingAttachmentName
-        val docText = pendingAttachmentText
-        if (text.isEmpty() && imgBytes == null && docText.isNullOrBlank()) return
+        if (text.isEmpty()) return
 
         if (currentSession.compareMode) {
             val targets = resolveCompareTargets()
@@ -1168,14 +1028,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             etInput.setText("")
-            clearPendingAttachments()
-            val savedPath = imgBytes?.let { repo.saveImageBytes(it) }
-            val fallbackLabel = when {
-                !docName.isNullOrBlank() -> "请阅读并分析附带文档「$docName」"
-                savedPath != null -> "请分析这张图片"
-                else -> text
-            }
-            appendUserMessage(text.ifBlank { fallbackLabel }, savedPath, docName, docText)
+            appendUserMessage(text)
             launchCompareGeneration(targets)
         } else {
             val node = nodes.firstOrNull { it.id == currentSession.selectedNodeId && it.enabled }
@@ -1186,14 +1039,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             etInput.setText("")
-            clearPendingAttachments()
-            val savedPath = imgBytes?.let { repo.saveImageBytes(it) }
-            val fallbackLabel = when {
-                !docName.isNullOrBlank() -> "请阅读并分析附带文档「$docName」"
-                savedPath != null -> "请分析这张图片"
-                else -> text
-            }
-            appendUserMessage(text.ifBlank { fallbackLabel }, savedPath, docName, docText)
+            appendUserMessage(text)
             launchSingleGeneration(node, modelId)
         }
     }
@@ -1209,22 +1055,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun appendUserMessage(
-        text: String,
-        imagePath: String?,
-        attachmentName: String?,
-        attachmentText: String?
-    ) {
+    private fun appendUserMessage(text: String) {
         if (currentSession.messages.isEmpty()) {
             currentSession.title = text.replace('\n', ' ').take(22)
         }
         currentSession.messages.add(
             ChatMessage(
                 role = MessageRole.USER,
-                content = text,
-                imagePath = imagePath,
-                attachmentName = attachmentName,
-                attachmentText = attachmentText
+                content = text
             )
         )
         currentSession.updatedAt = System.currentTimeMillis()
@@ -1251,159 +1089,21 @@ class MainActivity : AppCompatActivity() {
             cont.invokeOnCancellation { dlg.dismiss() }
         }
 
-    private fun maybeUpdateForegroundNotif(status: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastNotifUpdateMs > 1500L) {
-            lastNotifUpdateMs = now
-            GenerationService.update(this, status)
-        }
-    }
-
     private fun launchSingleGeneration(node: ServerNode, modelId: String) {
         requestNotificationPermissionIfNeeded()
-        val genId = ++currentGenId
-        val targetSession = currentSession
         val history = buildHistoryForApi()
-        val assistantMsg = ChatMessage(
-            role = MessageRole.ASSISTANT,
+        GenerationManager.startSingle(
+            context = this,
+            sessionsRef = sessions,
+            nodesRef = nodes,
+            mcpServers = mcpServers.toList(),
+            targetSession = currentSession,
+            node = node,
             modelId = modelId,
-            nodeName = node.name,
-            isStreaming = true,
-            statusText = "连接中…"
+            history = history,
+            settings = settings.copy()
         )
-        targetSession.messages.add(assistantMsg)
-        val msgIndex = targetSession.messages.lastIndex
-        chatAdapter.notifyItemInserted(msgIndex)
         scrollToBottom(force = true)
-
-        isGenerating = true
-        refreshHeaderAndBanner()
-        GenerationService.start(this, "$modelId · 连接中…")
-
-        activeJob = scope.launch {
-            if (node.isOpenWebUi) {
-                openWebUiClient.streamChat(
-                    node = node,
-                    modelId = modelId,
-                    session = targetSession,
-                    history = history,
-                    settings = settings,
-                    onTokenRefreshed = { newToken ->
-                        val idx = nodes.indexOfFirst { it.id == node.id }
-                        if (idx >= 0) {
-                            nodes[idx] = nodes[idx].copy(apiKey = newToken)
-                            repo.saveNodes(nodes)
-                        }
-                    },
-                    onRemoteChatLinked = { remoteId ->
-                        targetSession.remoteChatId = remoteId
-                        targetSession.remoteNodeId = node.id
-                        repo.saveSessions(sessions)
-                    },
-                    onToolTraceUpdate = { trace ->
-                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                        val existingIdx = assistantMsg.toolTraces.indexOfFirst { it.id == trace.id }
-                        if (existingIdx >= 0) assistantMsg.toolTraces[existingIdx] = trace
-                        else assistantMsg.toolTraces.add(trace)
-                        chatAdapter.notifyItemChanged(msgIndex)
-                        scrollToBottom(force = false)
-                    },
-                    onCallCreated = { call -> activeCalls.add(call) },
-                    onProgress = { progress ->
-                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                        assistantMsg.content = progress.content
-                        assistantMsg.thinking = progress.thinking
-                        assistantMsg.statusText = progress.statusText
-                        assistantMsg.tokensPerSec = progress.tokensPerSec
-                        assistantMsg.tokenCount = progress.tokenCount
-                        assistantMsg.elapsedMs = progress.elapsedMs
-                        chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
-                        scrollToBottom(force = false)
-                        maybeUpdateForegroundNotif("$modelId · ${progress.statusText}")
-                    },
-                    onComplete = { progress ->
-                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                        assistantMsg.content = progress.content
-                        assistantMsg.thinking = progress.thinking
-                        assistantMsg.statusText = progress.statusText
-                        assistantMsg.tokensPerSec = progress.tokensPerSec
-                        assistantMsg.tokenCount = progress.tokenCount
-                        assistantMsg.elapsedMs = progress.elapsedMs
-                        assistantMsg.isStreaming = false
-                        finishGeneration(genId, msgIndex)
-                    },
-                    onError = { err ->
-                        if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                        assistantMsg.error = err
-                        assistantMsg.isStreaming = false
-                        finishGeneration(genId, msgIndex)
-                    }
-                )
-                return@launch
-            }
-
-            // Standard direct OpenAI /v1 + optional Client-Side Streamable HTTP MCP
-            val activeTools = mutableListOf<McpToolSpec>()
-            if (settings.enableMcpTools) {
-                val enabledSrvs = mcpServers.filter { it.enabled }
-                if (enabledSrvs.isNotEmpty()) {
-                    assistantMsg.statusText = "加载 MCP 工具列表…"
-                    chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
-                    enabledSrvs.forEach { srv ->
-                        val res = mcpClient.discoverTools(srv)
-                        if (res.error == null) activeTools.addAll(res.tools)
-                    }
-                }
-            }
-
-            client.streamChat(
-                node = node,
-                modelId = modelId,
-                history = history,
-                settings = settings,
-                mcpTools = activeTools,
-                mcpClient = if (activeTools.isNotEmpty()) mcpClient else null,
-                onToolApproval = { spec, args -> askToolApproval(spec, args) },
-                onToolTraceUpdate = { trace ->
-                    if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                    val existingIdx = assistantMsg.toolTraces.indexOfFirst { it.id == trace.id }
-                    if (existingIdx >= 0) assistantMsg.toolTraces[existingIdx] = trace
-                    else assistantMsg.toolTraces.add(trace)
-                    chatAdapter.notifyItemChanged(msgIndex)
-                    scrollToBottom(force = false)
-                },
-                onCallCreated = { call -> activeCalls.add(call) },
-                onProgress = { progress ->
-                    if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                    assistantMsg.content = progress.content
-                    assistantMsg.thinking = progress.thinking
-                    assistantMsg.statusText = progress.statusText
-                    assistantMsg.tokensPerSec = progress.tokensPerSec
-                    assistantMsg.tokenCount = progress.tokenCount
-                    assistantMsg.elapsedMs = progress.elapsedMs
-                    chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
-                    scrollToBottom(force = false)
-                    maybeUpdateForegroundNotif("$modelId · ${progress.statusText}")
-                },
-                onComplete = { progress ->
-                    if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                    assistantMsg.content = progress.content
-                    assistantMsg.thinking = progress.thinking
-                    assistantMsg.statusText = progress.statusText
-                    assistantMsg.tokensPerSec = progress.tokensPerSec
-                    assistantMsg.tokenCount = progress.tokenCount
-                    assistantMsg.elapsedMs = progress.elapsedMs
-                    assistantMsg.isStreaming = false
-                    finishGeneration(genId, msgIndex)
-                },
-                onError = { err ->
-                    if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                    assistantMsg.error = err
-                    assistantMsg.isStreaming = false
-                    finishGeneration(genId, msgIndex)
-                }
-            )
-        }
     }
 
     private fun resolveCompareTargets(): List<Pair<ServerNode, String>> {
@@ -1419,110 +1119,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchCompareGeneration(targets: List<Pair<ServerNode, String>>) {
         requestNotificationPermissionIfNeeded()
-        val genId = ++currentGenId
-        val targetSession = currentSession
         val history = buildHistoryForApi()
-        val entries = targets.map { (node, modelId) ->
-            CompareEntry(
-                nodeId = node.id,
-                nodeName = node.name,
-                modelId = modelId,
-                isStreaming = true,
-                statusText = "并发请求中…"
-            )
-        }.toMutableList()
-
-        val compareMsg = ChatMessage(
-            role = MessageRole.COMPARE,
-            isStreaming = true,
-            compareEntries = entries
+        GenerationManager.startCompare(
+            context = this,
+            sessionsRef = sessions,
+            nodesRef = nodes,
+            targetSession = currentSession,
+            targets = targets,
+            history = history,
+            settings = settings.copy()
         )
-        targetSession.messages.add(compareMsg)
-        val msgIndex = targetSession.messages.lastIndex
-        chatAdapter.notifyItemInserted(msgIndex)
         scrollToBottom(force = true)
-
-        isGenerating = true
-        refreshHeaderAndBanner()
-        GenerationService.start(this, "PK 并发对比 (${targets.size} 路)…")
-
-        activeJob = scope.launch {
-            val jobs = targets.mapIndexed { idx, (node, modelId) ->
-                val entry = entries[idx]
-                async {
-                    client.streamChat(
-                        node = node,
-                        modelId = modelId,
-                        history = history,
-                        settings = settings,
-                        onCallCreated = { call -> activeCalls.add(call) },
-                        onProgress = { p ->
-                            if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                            entry.content = p.content
-                            entry.thinking = p.thinking
-                            entry.statusText = p.statusText
-                            entry.tokensPerSec = p.tokensPerSec
-                            entry.tokenCount = p.tokenCount
-                            entry.elapsedMs = p.elapsedMs
-                            chatAdapter.notifyItemChanged(msgIndex, ChatAdapter.PAYLOAD_STREAM)
-                            scrollToBottom(force = false)
-                        },
-                        onComplete = { p ->
-                            if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                            entry.content = p.content
-                            entry.thinking = p.thinking
-                            entry.statusText = p.statusText
-                            entry.tokensPerSec = p.tokensPerSec
-                            entry.tokenCount = p.tokenCount
-                            entry.elapsedMs = p.elapsedMs
-                            entry.isStreaming = false
-                            chatAdapter.notifyItemChanged(msgIndex)
-                        },
-                        onError = { err ->
-                            if (genId != currentGenId || currentSession.id != targetSession.id) return@streamChat
-                            entry.error = err
-                            entry.isStreaming = false
-                            chatAdapter.notifyItemChanged(msgIndex)
-                        }
-                    )
-                }
-            }
-            jobs.awaitAll()
-            if (genId == currentGenId && currentSession.id == targetSession.id) {
-                compareMsg.isStreaming = false
-                finishGeneration(genId, msgIndex)
-            }
-        }
-    }
-
-    private fun finishGeneration(genId: Long, msgIndex: Int) {
-        if (genId != currentGenId) return
-        isGenerating = false
-        activeCalls.clear()
-        GenerationService.stop(this)
-        currentSession.updatedAt = System.currentTimeMillis()
-        if (msgIndex in currentSession.messages.indices) chatAdapter.notifyItemChanged(msgIndex)
-        repo.saveSessions(sessions)
-        refreshHeaderAndBanner()
-        sessionAdapter.update(filteredSessions(), currentSession.id)
     }
 
     private fun cancelActiveGeneration() {
-        currentGenId++
-        val snapshot = synchronized(activeCalls) { activeCalls.toList() }
-        snapshot.forEach { runCatching { it.cancel() } }
-        activeCalls.clear()
-        activeJob?.cancel()
-        activeJob = null
-        isGenerating = false
-        GenerationService.stop(this)
-        currentSession.messages.forEach { m ->
-            m.isStreaming = false
-            m.compareEntries.forEach { it.isStreaming = false }
-        }
-        chatAdapter.notifyDataSetChanged()
-        repo.saveSessions(sessions)
-        refreshHeaderAndBanner()
+        GenerationManager.cancelActive(this)
     }
 
     private fun regenerateFrom(msg: ChatMessage) {

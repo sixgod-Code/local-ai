@@ -127,21 +127,15 @@
           <!-- Composer -->
           <div class="composer-wrap">
             <div id="composer-card" class="composer-card">
-              <div id="attachments-bar" class="attachments-bar" hidden></div>
               <textarea
                 id="chat-input"
                 class="chat-input scroller"
                 rows="1"
-                placeholder="输入消息… (Enter 发送 · Shift+Enter 换行 · 支持粘贴图片或拖入代码/文本文件)"
+                placeholder="输入消息… (Enter 发送 · Shift+Enter 换行)"
                 aria-label="聊天输入框"
               ></textarea>
               <div class="composer-toolbar">
                 <div class="composer-tools-left">
-                  <input id="file-input" type="file" multiple accept="image/*,.txt,.md,.json,.js,.mjs,.ts,.tsx,.jsx,.py,.go,.rs,.java,.kt,.c,.cpp,.h,.cs,.html,.css,.scss,.xml,.yaml,.yml,.toml,.ini,.sh,.bat,.ps1,.sql,.csv,.log" hidden>
-                  <button id="btn-attach" type="button" class="tool-chip-btn" title="上传图片(视觉模型)或文本/代码文件">
-                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                    <span>附件</span>
-                  </button>
                   <button id="btn-composer-clear-ctx" type="button" class="tool-chip-btn" title="清除上下文分割线">
                     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16"/><circle cx="12" cy="12" r="2"/></svg>
                     <span>新上下文</span>

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, shell, nativeImage } from 'electron';
+import { app, BrowserWindow, Menu, Notification, Tray, shell, nativeImage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,8 @@ const APP_ROOT = path.resolve(__dirname, '..');
 
 let mainWindow = null;
 let serverInstance = null;
+let tray = null;
+let isQuitting = false;
 
 function fileExists(p) {
   try {
@@ -194,8 +196,45 @@ async function createMainWindow() {
     mainWindow.show();
   });
 
-  mainWindow.on('close', () => {
+  if (icon && !tray) {
+    tray = new Tray(icon);
+    tray.setToolTip('Local AI');
+    const showWin = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    };
+    tray.on('click', showWin);
+    tray.on('double-click', showWin);
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '显示 Local AI', click: showWin },
+        { type: 'separator' },
+        {
+          label: '退出 Local AI',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ])
+    );
+  }
+
+  mainWindow.on('close', (event) => {
     saveWindowState(dataDir, mainWindow);
+    const activeCount = serverInstance?.getActiveStreamCount?.() || 0;
+    if (!isQuitting && activeCount > 0) {
+      event.preventDefault();
+      mainWindow.hide();
+      if (Notification.isSupported()) {
+        new Notification({
+          title: 'Local AI 仍在后台生成',
+          body: '当前对话未中断，后台完成后会自动保存。点击右下角托盘图标可随时恢复窗口。',
+        }).show();
+      }
+    }
   });
 
   mainWindow.on('closed', () => {
@@ -212,6 +251,7 @@ if (!gotLock) {
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
       mainWindow.focus();
     }
   });
@@ -222,10 +262,17 @@ if (!gotLock) {
   });
 
   app.on('window-all-closed', () => {
-    app.quit();
+    if (isQuitting || (serverInstance?.getActiveStreamCount?.() || 0) === 0) {
+      app.quit();
+    }
   });
 
   app.on('before-quit', async () => {
+    isQuitting = true;
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
     if (serverInstance) {
       const s = serverInstance;
       serverInstance = null;

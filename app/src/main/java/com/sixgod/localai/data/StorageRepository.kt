@@ -16,6 +16,56 @@ class StorageRepository(context: Context) {
     private val presetsFile: File = File(appDir, "presets.json")
     private val sessionsFile: File = File(appDir, "sessions.json")
     private val settingsFile: File = File(appDir, "settings.json")
+    private val pendingRemoteFile: File = File(appDir, "pending_remote_job.json")
+
+    data class PendingRemoteJob(
+        val localSessionId: String,
+        val localMessageId: String,
+        val nodeId: String,
+        val modelId: String,
+        val remoteChatId: String,
+        val remoteMessageId: String,
+        val createdAt: Long = System.currentTimeMillis()
+    )
+
+    fun savePendingRemoteJob(job: PendingRemoteJob) {
+        val obj = JSONObject().apply {
+            put("localSessionId", job.localSessionId)
+            put("localMessageId", job.localMessageId)
+            put("nodeId", job.nodeId)
+            put("modelId", job.modelId)
+            put("remoteChatId", job.remoteChatId)
+            put("remoteMessageId", job.remoteMessageId)
+            put("createdAt", job.createdAt)
+        }
+        atomicWrite(pendingRemoteFile, obj.toString())
+    }
+
+    fun loadPendingRemoteJob(): PendingRemoteJob? {
+        if (!pendingRemoteFile.exists()) return null
+        return runCatching {
+            val obj = JSONObject(pendingRemoteFile.readText(Charsets.UTF_8))
+            val createdAt = obj.optLong("createdAt", 0L)
+            // Expire stale pending jobs older than 30 minutes
+            if (System.currentTimeMillis() - createdAt > 30 * 60 * 1000L) {
+                pendingRemoteFile.delete()
+                return null
+            }
+            PendingRemoteJob(
+                localSessionId = obj.optString("localSessionId"),
+                localMessageId = obj.optString("localMessageId"),
+                nodeId = obj.optString("nodeId"),
+                modelId = obj.optString("modelId"),
+                remoteChatId = obj.optString("remoteChatId"),
+                remoteMessageId = obj.optString("remoteMessageId"),
+                createdAt = createdAt
+            ).takeIf { it.remoteChatId.isNotBlank() && it.remoteMessageId.isNotBlank() }
+        }.getOrNull()
+    }
+
+    fun clearPendingRemoteJob() {
+        runCatching { if (pendingRemoteFile.exists()) pendingRemoteFile.delete() }
+    }
 
     // ── Externalized Image Attachment Storage (keeps sessions.json lightweight) ──
 

@@ -447,6 +447,7 @@ export async function startServer(options = {}) {
   const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
   const ASSISTANTS_PATH = path.join(DATA_DIR, 'assistants.json');
   const CONVERSATIONS_PATH = path.join(DATA_DIR, 'conversations.json');
+  let activeStreamCount = 0;
 
   const VENDOR_ROOTS = {
     '/vendor/marked/': path.join(NODE_MODULES_DIR, 'marked', 'lib'),
@@ -577,23 +578,42 @@ export async function startServer(options = {}) {
           },
         };
         const existingId = String(body.remoteChatId || '').trim();
-        const chatUrl = existingId ? `${origin}/api/v1/chats/${existingId}` : `${origin}/api/v1/chats/new`;
-        let chatResp = await fetch(chatUrl, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify(chatSnapshot),
-        });
-        if (chatResp.status === 401 && provider.email && provider.password) {
-          token = await openWebUiSignIn(origin, provider.email, provider.password);
-          await persistTokenIfNeeded(token);
-          chatResp = await fetch(chatUrl, {
+        let chatResp = null;
+        if (existingId) {
+          chatResp = await fetch(`${origin}/api/v1/chats/${existingId}`, {
             method: 'POST',
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             body: JSON.stringify(chatSnapshot),
           });
+          if (chatResp.status === 401 && provider.email && provider.password) {
+            token = await openWebUiSignIn(origin, provider.email, provider.password);
+            await persistTokenIfNeeded(token);
+            chatResp = await fetch(`${origin}/api/v1/chats/${existingId}`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify(chatSnapshot),
+            });
+          }
+        }
+        // Fallback to /api/v1/chats/new if no existingId or the remote chat was deleted/inaccessible
+        if (!chatResp || !chatResp.ok) {
+          chatResp = await fetch(`${origin}/api/v1/chats/new`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(chatSnapshot),
+          });
+          if (chatResp.status === 401 && provider.email && provider.password) {
+            token = await openWebUiSignIn(origin, provider.email, provider.password);
+            await persistTokenIfNeeded(token);
+            chatResp = await fetch(`${origin}/api/v1/chats/new`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify(chatSnapshot),
+            });
+          }
         }
         const chatJson = chatResp.ok ? await chatResp.json().catch(() => ({})) : {};
-        const remoteChatId = chatJson.id || existingId;
+        const remoteChatId = chatJson.id || '';
         const toolIds = (provider.modelToolIds && provider.modelToolIds[model]) || [];
 
         const compPayload = {
@@ -645,13 +665,20 @@ export async function startServer(options = {}) {
         if (ct.includes('application/json')) {
           const compJson = await compResp.json();
           if (compJson.run_ids || (compJson.status && remoteChatId)) {
-            for (let attempt = 1; attempt <= 220; attempt++) {
+            for (let attempt = 1; attempt <= 600; attempt++) {
               if (clientClosed) break;
-              await new Promise((r) => setTimeout(r, attempt <= 4 ? 700 : 950));
+              await new Promise((r) => setTimeout(r, attempt <= 4 ? 700 : 1000));
               if (clientClosed) break;
-              const pollResp = await fetch(`${origin}/api/v1/chats/${remoteChatId}`, {
+              let pollResp = await fetch(`${origin}/api/v1/chats/${remoteChatId}`, {
                 headers: { Authorization: `Bearer ${token}` },
               });
+              if (pollResp.status === 401 && provider.email && provider.password) {
+                token = await openWebUiSignIn(origin, provider.email, provider.password);
+                await persistTokenIfNeeded(token);
+                pollResp = await fetch(`${origin}/api/v1/chats/${remoteChatId}`, {
+                  headers: { Authorization: `Bearer ${token}` },
+                });
+              }
               if (!pollResp.ok) continue;
               const pollJson = await pollResp.json().catch(() => null);
               const msgObj = pollJson?.chat?.history?.messages?.[assistantMsgId];
@@ -1273,7 +1300,12 @@ export async function startServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/chat/stream') {
         const body = await readRequestBody(req);
-        return await handleChatStream(req, res, body);
+        activeStreamCount++;
+        try {
+          return await handleChatStream(req, res, body);
+        } finally {
+          activeStreamCount = Math.max(0, activeStreamCount - 1);
+        }
       }
 
       if (req.method === 'GET' && pathname.startsWith('/vendor/')) {
@@ -1316,6 +1348,7 @@ export async function startServer(options = {}) {
     port: boundPort,
     url: `http://${HOST}:${boundPort}`,
     dataDir: DATA_DIR,
+    getActiveStreamCount: () => activeStreamCount,
     close: () =>
       new Promise((resolve) => {
         server.close(() => resolve());

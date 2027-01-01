@@ -1,6 +1,6 @@
 {
   "name": "local-ai-desktop",
-  "version": "3.0.0",
+  "version": "3.0.3",
   "description": "Local AI Desktop — Antigravity 极简风格私有大模型桌面工作台（支持 Open WebUI 服务端 MCP 与手机端云同步）",
   "type": "module",
   "main": "electron/main.mjs",

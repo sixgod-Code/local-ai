@@ -22,8 +22,8 @@
 > **Local AI v3.0** 将移动端（Rust 原生核心 + Kotlin）与桌面端（原 `LumenChat` 重构为 `desktop/`）正式合二为一：统一采用仿 Antigravity 的极简深曜石界面与全新红色小怪兽品牌图标，双端均原生支持 **OpenAI `/v1` 直连**、**Open WebUI 后端模式（服务端 MCP + 双端会话云同步）** 与 **多模型并发 PK**。
 
 ### 仓库结构
-- `app/` + `rust-core/`：原生安卓客户端（6.4 MB，Rust JNI 音频 DSP / 流式解析 / 视觉与 PDF / 零第三方离线语音 / 系统分享直达 / 前台服务保活）
-- `desktop/`：Windows 桌面端客户端（支持 `npm start` 网页模式与 `npm run build:exe` 单文件便携版 `Local AI.exe`，内置 KaTeX / Highlight.js / Open WebUI 云同步）
+- `app/` + `rust-core/`：原生安卓客户端（约 6.3 MB，Rust JNI 音频 DSP / 流式解析 / 零第三方离线语音 / 系统分享文本直达 / 后台持续推理与云端断线续接）
+- `desktop/`：Windows 桌面端客户端（支持 `npm start` 网页模式与 `npm run build:exe` 便携版 `Local AI.exe`，内置 KaTeX / Highlight.js / Open WebUI 云同步与系统托盘后台生成防中断）
 - `server/`：可选私有服务端套件（100% 离线 SenseVoice + Kokoro 语音网关、透明 `-web` SearXNG 联网代理、Streamable HTTP MCP 示例）
 
 ---
@@ -37,11 +37,13 @@
 2. **💬 完整桌面级文字、多角色预设与多模型 PK**
    - 支持 **OpenAI `/v1` 直连**（Ollama / LM Studio / llama.cpp / vLLM）与 **Open WebUI 后端模式**双轨接入，一键测速拉取模型、JSON 批量导入导出。
    - 实时流式输出 + 可折叠「深度思考」+ 真实 `tok/s` 测速 + **消息编辑重发 / 重新生成 / 单条删除** + 一键切换**多助手角色预设**（SRE 运维 / 中英互译 / 代码架构 / 文档精炼 / 自定义）+ 导出对话为 Markdown。
-   - **前台服务保活**：模型长思考或调用工具期间自动开启轻量通知保活，切去微信或锁屏不中断流式输出，完成后自动退出零后台耗电。
+   - **后台持续生成不断线**：
+     - **手机端**：生成引擎完全独立于界面生命周期，切后台、锁屏或划掉应用卡片后前台服务继续完成推理并自动落盘（完成后弹通知提醒）；Open WebUI 云端节点即便进程被强杀，重新打开 App 也会自动续接并拉回服务端生成的完整回复。
+     - **电脑端**：正在生成时关闭窗口会自动隐藏至右下角系统托盘继续跑完并保存，点托盘图标秒还原；空闲时点击关闭则直接干净退出。
    - 右上角一键进入 **PK 模式**，2–3 个模型同屏并发回答同一问题并支持「设为上下文」继续追问。
-3. **🖼️ 拍照识图 + 文档 / PDF 解析 + 系统分享直达**
-   - 底部附件按钮支持 **📷 拍照识图 / 🖼️ 相册选图 / 📄 文档上传（TXT / 日志 / 代码 / JSON / YAML / PDF）**；图片自动压缩外置落盘，永不撑爆会话 JSON；扫描版 PDF 自动渲染首页供视觉模型识图。
-   - 注册安卓系统 **Share Sheet**，在浏览器、微信、文件管理器里点「分享 → Local AI」即可一键把网页、图片或 PDF 丢给大模型分析。
+3. **⚡ 极简纯对话与系统分享直达**
+   - 专注纯文本对话、实时语音与服务端全权工具调用，移除冗余图片/文件附件入口，界面更轻更干净。
+   - 注册安卓系统文本 **Share Sheet**，在浏览器、微信里点「分享 → Local AI」即可一键把文本丢给大模型分析。
 4. **🎙️ 100% 零第三方私密语音通话**
    - 配合仓库内置 `server/voice_gateway.py`（纯本地 `sherpa-onnx` SenseVoice STT + Kokoro TTS），从收音、转写、推理到播报**全程零第三方云服务**。
    - 60fps 发光小机器人表情交互（聆听/思考/说话/眨眼动画），支持自适应 VAD 自动连续对话与按住说话切换，点击小机器人随时打断，通话记录自动沉淀进文字会话。
@@ -53,7 +55,7 @@
 
 ## 一、手机端安装（1 分钟上手）
 
-1. 前往 [Releases 最新版本](https://github.com/sixgod-Code/local-ai/releases/latest) 下载 **`LocalAI-v2.0.0.apk`**（约 6 MB，支持 Android 8.0–16）。
+1. 前往 [Releases 最新版本](https://github.com/sixgod-Code/local-ai/releases/latest) 下载 **`LocalAI-v3.0.3.apk`**（约 6.3 MB，支持 Android 8.0–16）。
 2. 安装后打开 **Local AI** → 点右上角 **⚙ 设置 → + 添加节点**：
    - **连家里电脑 Ollama**：先在电脑设置 `OLLAMA_HOST=0.0.0.0:11434` 并放行防火墙 11434 端口、重启 Ollama；App 内填 `http://电脑局域网IP:11434/v1`（API Key 留空）。
    - **连 LM Studio**：开启 `Serve on Local Network`，填 `http://电脑局域网IP:1234/v1`。
